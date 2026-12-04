@@ -1,3 +1,5 @@
+import csv
+import io
 import os
 import re
 import sqlite3
@@ -9,20 +11,20 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TOKEN = os.environ.get("BOT_TOKEN", "")
 DB_PATH = os.path.join(BASE_DIR, "expenses.db")
 
-CATEGORIES = ["дорога", "маркет", "їжа", "паби", "інше"]
+CATEGORIES = ["дорога", "маркет", "їжа", "паби", "аптеки", "інше"]
 CAT_EMOJI = {
     "дорога": "🚗",
     "маркет": "🛒",
     "їжа": "🍔",
     "паби": "🍺",
+    "аптеки": "💊",
     "інше": "📦",
 }
 
 BTN_EXPENSES = "💸 Витрати"
 BTN_INCOME = "💵 Надходження"
-BTN_BUDGET = "⚙️ Встановити бюджет"
-BTN_DAYS = "📅 Кількість днів"
-BTN_RESET = "🔄 Перезапустити бюджет"
+BTN_HISTORY = "📜 Історія"
+BTN_SETTINGS = "⚙️ Налаштування"
 
 bot = telebot.TeleBot(TOKEN, threaded=False)
 user_states = {}
@@ -40,12 +42,18 @@ def init_db():
                 total_budget REAL DEFAULT 0,
                 total_spent REAL DEFAULT 0,
                 cycle_start TEXT,
-                cycle_days INTEGER DEFAULT 3
+                cycle_days INTEGER DEFAULT 3,
+                bank_balance REAL DEFAULT 0,
+                piggy_bank REAL DEFAULT 0
             )
         """)
         cols = [r[1] for r in conn.execute("PRAGMA table_info(user_budget)").fetchall()]
         if "cycle_days" not in cols:
             conn.execute("ALTER TABLE user_budget ADD COLUMN cycle_days INTEGER DEFAULT 3")
+        if "bank_balance" not in cols:
+            conn.execute("ALTER TABLE user_budget ADD COLUMN bank_balance REAL DEFAULT 0")
+        if "piggy_bank" not in cols:
+            conn.execute("ALTER TABLE user_budget ADD COLUMN piggy_bank REAL DEFAULT 0")
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS categories (
@@ -54,6 +62,16 @@ def init_db():
                 budget REAL DEFAULT 0,
                 spent REAL DEFAULT 0,
                 PRIMARY KEY (user_id, name)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS transactions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                category TEXT,
+                amount REAL,
+                note TEXT DEFAULT '',
+                created_at TEXT
             )
         """)
 
@@ -65,7 +83,9 @@ def ensure_user(user_id: int):
         ).fetchone()
         if not row:
             conn.execute(
-                "INSERT INTO user_budget (user_id, total_budget, total_spent, cycle_start, cycle_days) VALUES (?, 0, 0, ?, 3)",
+                """INSERT INTO user_budget
+                   (user_id, total_budget, total_spent, cycle_start, cycle_days, bank_balance, piggy_bank)
+                   VALUES (?, 0, 0, ?, 3, 0, 0)""",
                 (user_id, datetime.now().isoformat()),
             )
         for cat in CATEGORIES:
@@ -75,11 +95,22 @@ def ensure_user(user_id: int):
             )
 
 
+def sync_total_budget(conn, user_id: int) -> float:
+    total = conn.execute(
+        "SELECT COALESCE(SUM(budget), 0) FROM categories WHERE user_id = ?",
+        (user_id,),
+    ).fetchone()[0]
+    conn.execute(
+        "UPDATE user_budget SET total_budget = ? WHERE user_id = ?",
+        (total, user_id),
+    )
+    return total
+
+
 def main_keyboard():
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
     kb.row(BTN_EXPENSES, BTN_INCOME)
-    kb.row(BTN_BUDGET, BTN_DAYS)
-    kb.row(BTN_RESET)
+    kb.row(BTN_HISTORY, BTN_SETTINGS)
     return kb
 
 
@@ -99,33 +130,47 @@ def parse_days(text: str):
         return None
 
 
-def apply_expense(user_id: int, category: str, amount: float):
+def progress_bar(spent: float, budget: float, width: int = 8) -> str:
+    if budget <= 0:
+        return "░" * width
+    pct = max(0, min(100, int((spent / budget) * 100)))
+    filled = min(width, round((spent / budget) * width))
+    return f"{'█' * filled}{'░' * (width - filled)} {pct}%"
+
+
+def apply_expense(user_id: int, category: str, amount: float, note: str = ""):
     with get_conn() as conn:
         conn.execute(
             "UPDATE categories SET spent = spent + ? WHERE user_id = ? AND name = ?",
             (amount, user_id, category),
         )
         conn.execute(
-            "UPDATE user_budget SET total_spent = total_spent + ? WHERE user_id = ?",
-            (amount, user_id),
+            "UPDATE user_budget SET total_spent = total_spent + ?, bank_balance = bank_balance - ? WHERE user_id = ?",
+            (amount, amount, user_id),
+        )
+        conn.execute(
+            "INSERT INTO transactions (user_id, category, amount, note, created_at) VALUES (?, ?, ?, ?, ?)",
+            (user_id, category, amount, note, datetime.now().isoformat()),
         )
         cat_budget, cat_spent = conn.execute(
             "SELECT budget, spent FROM categories WHERE user_id = ? AND name = ?",
             (user_id, category),
         ).fetchone()
-        total_budget, total_spent = conn.execute(
-            "SELECT total_budget, total_spent FROM user_budget WHERE user_id = ?",
+        total_budget, total_spent, bank_balance = conn.execute(
+            "SELECT total_budget, total_spent, bank_balance FROM user_budget WHERE user_id = ?",
             (user_id,),
         ).fetchone()
 
     cat_left = cat_budget - cat_spent
     total_left = total_budget - total_spent
     emoji = CAT_EMOJI.get(category, "📂")
+    note_str = f" — {note}" if note else ""
 
     reply = (
-        f"✅ Списано {amount:.2f} грн ({emoji} {category})\n"
+        f"✅ Списано {amount:.2f} грн ({emoji} {category}{note_str})\n"
         f"{emoji} Залишок «{category}»: {cat_left:.2f} грн\n"
-        f"💰 Загальний залишок: {total_left:.2f} грн"
+        f"💰 Активний бюджет: {total_left:.2f} грн\n"
+        f"🏦 Банк: {bank_balance:.2f} грн"
     )
     if cat_left < 0 or total_left < 0:
         reply += "\n⚠️ Увага: ліміт перевищено!"
@@ -138,9 +183,9 @@ def cmd_start(message):
     user_states.pop(message.from_user.id, None)
     bot.send_message(
         message.chat.id,
-        "Привіт! Панель управління готова.\n"
-        "Щоб записати витрату, натисни «💸 Витрати» або просто напиши в чат, наприклад:\n"
-        "180 їжа",
+        "Привіт! Панель управління оновлено.\n"
+        "Пиши витрату у форматі «180 їжа» або «180 їжа шаурма», "
+        "або користуйся кнопками нижче.",
         reply_markup=main_keyboard(),
     )
 
@@ -152,8 +197,9 @@ def btn_expenses(message):
     user_states.pop(uid, None)
 
     with get_conn() as conn:
-        total_budget, total_spent, cycle_start, cycle_days = conn.execute(
-            "SELECT total_budget, total_spent, cycle_start, cycle_days FROM user_budget WHERE user_id = ?",
+        total_budget, total_spent, cycle_start, cycle_days, bank_balance, piggy_bank = conn.execute(
+            """SELECT total_budget, total_spent, cycle_start, cycle_days, bank_balance, piggy_bank
+               FROM user_budget WHERE user_id = ?""",
             (uid,),
         ).fetchone()
         cats = conn.execute(
@@ -162,24 +208,38 @@ def btn_expenses(message):
         ).fetchall()
 
     cycle_days = cycle_days or 3
+    bank_balance = bank_balance or 0
+    piggy_bank = piggy_bank or 0
     cat_map = {name: (budget, spent) for name, budget, spent in cats}
+
     end_dt = datetime.fromisoformat(cycle_start) + timedelta(days=cycle_days)
     rem = end_dt - datetime.now()
+    total_left = total_budget - total_spent
+
     if rem.total_seconds() > 0:
-        time_str = f"{rem.days} дн. {rem.seconds // 3600} год. (період: {cycle_days} дн.)"
+        days_left = rem.days
+        hours_left = rem.seconds // 3600
+        time_str = f"{days_left} дн. {hours_left} год. (з {cycle_days} дн.)"
+        days_for_avg = max(1.0, rem.total_seconds() / 86400)
+        daily_str = f"📆 Орієнтир: ~{max(0.0, total_left) / days_for_avg:.0f} грн/день"
     else:
-        time_str = f"період ({cycle_days} дн.) завершився — натисни «{BTN_RESET}»"
+        time_str = f"період ({cycle_days} дн.) завершився — онови в «{BTN_SETTINGS}»"
+        daily_str = "📆 Період завершено"
 
     lines = [
         f"⏳ До кінця циклу: {time_str}",
-        f"💰 Загальний залишок: {total_budget - total_spent:.2f} / {total_budget:.2f} грн\n",
-        "📂 Залишки по категоріях:",
+        f"💰 Активний бюджет: {total_left:.2f} / {total_budget:.2f} грн",
+        daily_str,
+        f"🏦 Банк (загальний): {bank_balance:.2f} грн",
+        f"🪙 Скарбничка: {piggy_bank:.2f} грн\n",
+        "📂 Категорії:",
     ]
     for cat in CATEGORIES:
         b, s = cat_map.get(cat, (0, 0))
-        lines.append(f"{CAT_EMOJI[cat]} {cat}: {b - s:.2f} / {b:.2f} грн")
+        bar = progress_bar(s, b)
+        lines.append(f"{CAT_EMOJI[cat]} {cat}: {b - s:.2f} / {b:.2f} грн  [{bar}]")
 
-    lines.append("\nОбери категорію для запису або напиши «сума категорія»:")
+    lines.append("\nОбери категорію для запису або напиши «сума категорія [нотатка]»:")
 
     ikb = types.InlineKeyboardMarkup(row_width=3)
     ikb.add(
@@ -196,84 +256,62 @@ def btn_expenses(message):
 def btn_income(message):
     uid = message.from_user.id
     ensure_user(uid)
-    user_states[uid] = {"action": "wait_income"}
-    bot.send_message(
-        message.chat.id,
-        "💵 Введи суму надходження (грн), щоб додати до загального бюджету:",
-    )
-
-
-@bot.message_handler(func=lambda m: m.text == BTN_BUDGET)
-def btn_set_budget(message):
-    uid = message.from_user.id
-    ensure_user(uid)
     user_states.pop(uid, None)
 
-    with get_conn() as conn:
-        cycle_days = conn.execute(
-            "SELECT cycle_days FROM user_budget WHERE user_id = ?", (uid,)
-        ).fetchone()[0] or 3
-
     ikb = types.InlineKeyboardMarkup(row_width=2)
-    ikb.add(types.InlineKeyboardButton(f"💰 Загальний (на {cycle_days} дн.)", callback_data="setb:total"))
+    ikb.add(types.InlineKeyboardButton("🏦 У банк (зарплата)", callback_data="bank:add"))
     ikb.add(
         *[
-            types.InlineKeyboardButton(f"{CAT_EMOJI[c]} {c}", callback_data=f"setb:{c}")
+            types.InlineKeyboardButton(f"{CAT_EMOJI[c]} +{c}", callback_data=f"inc:{c}")
             for c in CATEGORIES
         ]
     )
-
-    bot.send_message(message.chat.id, "⚙️ Що саме хочеш встановити?", reply_markup=ikb)
-
-
-@bot.message_handler(func=lambda m: m.text == BTN_DAYS)
-def btn_set_days(message):
-    uid = message.from_user.id
-    ensure_user(uid)
-    user_states[uid] = {"action": "wait_days"}
-
-    with get_conn() as conn:
-        cycle_days = conn.execute(
-            "SELECT cycle_days FROM user_budget WHERE user_id = ?", (uid,)
-        ).fetchone()[0] or 3
-
-    ikb = types.InlineKeyboardMarkup(row_width=3)
-    ikb.add(
-        types.InlineKeyboardButton("3 дні", callback_data="days:3"),
-        types.InlineKeyboardButton("5 днів", callback_data="days:5"),
-        types.InlineKeyboardButton("7 днів", callback_data="days:7"),
-        types.InlineKeyboardButton("14 днів", callback_data="days:14"),
-        types.InlineKeyboardButton("30 днів", callback_data="days:30"),
-    )
-    bot.send_message(
-        message.chat.id,
-        f"📅 Поточний період: {cycle_days} дн.\n"
-        "Обери готовий варіант або напиши своє число (від 1 до 365):",
-        reply_markup=ikb,
-    )
+    bot.send_message(message.chat.id, "💵 Куди додати надходження?", reply_markup=ikb)
 
 
-@bot.message_handler(func=lambda m: m.text == BTN_RESET)
-def btn_reset(message):
+@bot.message_handler(func=lambda m: m.text == BTN_HISTORY)
+def btn_history(message):
     uid = message.from_user.id
     ensure_user(uid)
     user_states.pop(uid, None)
 
     with get_conn() as conn:
-        cycle_days = conn.execute(
-            "SELECT cycle_days FROM user_budget WHERE user_id = ?", (uid,)
-        ).fetchone()[0] or 3
+        rows = conn.execute(
+            "SELECT category, amount, note, created_at FROM transactions WHERE user_id = ? ORDER BY id DESC LIMIT 12",
+            (uid,),
+        ).fetchall()
+
+    if not rows:
+        bot.send_message(message.chat.id, "📜 Історія витрат поки порожня.")
+        return
+
+    lines = ["📜 Останні витрати:"]
+    for cat, amount, note, created_at in rows:
+        dt = datetime.fromisoformat(created_at).strftime("%d.%m %H:%M")
+        emoji = CAT_EMOJI.get(cat, "📂")
+        note_str = f" ({note})" if note else ""
+        lines.append(f"• {dt} — {emoji} {cat}: {amount:.2f} грн{note_str}")
 
     ikb = types.InlineKeyboardMarkup()
+    ikb.add(types.InlineKeyboardButton("↩️ Скасувати останню витрату", callback_data="undo:last"))
+    bot.send_message(message.chat.id, "\n".join(lines), reply_markup=ikb)
+
+
+@bot.message_handler(func=lambda m: m.text == BTN_SETTINGS)
+def btn_settings(message):
+    uid = message.from_user.id
+    ensure_user(uid)
+    user_states.pop(uid, None)
+
+    ikb = types.InlineKeyboardMarkup(row_width=2)
     ikb.add(
-        types.InlineKeyboardButton("✅ Так, перезапустити", callback_data="reset:yes"),
-        types.InlineKeyboardButton("❌ Скасувати", callback_data="reset:no"),
+        types.InlineKeyboardButton("💰 Бюджет (ліміти)", callback_data="menu:budget"),
+        types.InlineKeyboardButton("🏦 Банк (зарплата)", callback_data="menu:bank"),
+        types.InlineKeyboardButton("📅 Кількість днів", callback_data="menu:days"),
+        types.InlineKeyboardButton("🔄 Перезапустити бюджет", callback_data="menu:reset"),
+        types.InlineKeyboardButton("📤 Експорт CSV", callback_data="menu:export"),
     )
-    bot.send_message(
-        message.chat.id,
-        f"🔄 Обнулити всі витрати та почати новий цикл на {cycle_days} дн.?",
-        reply_markup=ikb,
-    )
+    bot.send_message(message.chat.id, "⚙️ Налаштування бота:", reply_markup=ikb)
 
 
 @bot.callback_query_handler(func=lambda call: True)
@@ -282,57 +320,219 @@ def handle_callbacks(call):
     ensure_user(uid)
     data = call.data
 
-    if data.startswith("exp:"):
+    if data == "menu:budget":
+        with get_conn() as conn:
+            total_budget = conn.execute(
+                "SELECT total_budget FROM user_budget WHERE user_id = ?", (uid,)
+            ).fetchone()[0]
+        ikb = types.InlineKeyboardMarkup(row_width=2)
+        ikb.add(*[types.InlineKeyboardButton(f"{CAT_EMOJI[c]} {c}", callback_data=f"setb:{c}") for c in CATEGORIES])
+        bot.answer_callback_query(call.id)
+        bot.send_message(
+            call.message.chat.id,
+            f"💰 Загальний бюджет автоматично рахується з категорій (зараз: {total_budget:.2f} грн).\n"
+            "Обери категорію, щоб змінити її ліміт:",
+            reply_markup=ikb,
+        )
+
+    elif data == "menu:bank":
+        with get_conn() as conn:
+            bank_balance = conn.execute(
+                "SELECT bank_balance FROM user_budget WHERE user_id = ?", (uid,)
+            ).fetchone()[0] or 0
+        ikb = types.InlineKeyboardMarkup(row_width=1)
+        ikb.add(
+            types.InlineKeyboardButton("➕ Додати зарплату / надходження", callback_data="bank:add"),
+            types.InlineKeyboardButton("✏️ Задати точний залишок у банку", callback_data="bank:set"),
+        )
+        bot.answer_callback_query(call.id)
+        bot.send_message(
+            call.message.chat.id,
+            f"🏦 Поточний баланс банку: {bank_balance:.2f} грн\nОбери дію:",
+            reply_markup=ikb,
+        )
+
+    elif data == "bank:add":
+        user_states[uid] = {"action": "wait_bank_add"}
+        bot.answer_callback_query(call.id)
+        bot.send_message(call.message.chat.id, "🏦 Введи суму зарплати/надходження в банк (грн):")
+
+    elif data == "bank:set":
+        user_states[uid] = {"action": "wait_bank_set"}
+        bot.answer_callback_query(call.id)
+        bot.send_message(call.message.chat.id, "🏦 Введи точний поточний баланс банку (грн):")
+
+    elif data.startswith("inc:"):
+        cat = data.split(":", 1)[1]
+        user_states[uid] = {"action": "wait_cat_income", "category": cat}
+        bot.answer_callback_query(call.id)
+        bot.send_message(
+            call.message.chat.id,
+            f"💵 Скільки додати до ліміту «{CAT_EMOJI.get(cat, '')} {cat}»? (грн)",
+        )
+
+    elif data == "menu:days":
+        user_states[uid] = {"action": "wait_days"}
+        with get_conn() as conn:
+            cycle_days = conn.execute(
+                "SELECT cycle_days FROM user_budget WHERE user_id = ?", (uid,)
+            ).fetchone()[0] or 3
+        ikb = types.InlineKeyboardMarkup(row_width=3)
+        ikb.add(
+            types.InlineKeyboardButton("3 дні", callback_data="days:3"),
+            types.InlineKeyboardButton("5 днів", callback_data="days:5"),
+            types.InlineKeyboardButton("7 днів", callback_data="days:7"),
+            types.InlineKeyboardButton("14 днів", callback_data="days:14"),
+            types.InlineKeyboardButton("30 днів", callback_data="days:30"),
+        )
+        bot.answer_callback_query(call.id)
+        bot.send_message(
+            call.message.chat.id,
+            f"📅 Поточний період: {cycle_days} дн.\nОбери варіант або напиши число (1–365):",
+            reply_markup=ikb,
+        )
+
+    elif data == "menu:reset":
+        with get_conn() as conn:
+            total_budget, total_spent, cycle_days = conn.execute(
+                "SELECT total_budget, total_spent, cycle_days FROM user_budget WHERE user_id = ?",
+                (uid,),
+            ).fetchone()
+            top_cat = conn.execute(
+                "SELECT name, spent FROM categories WHERE user_id = ? ORDER BY spent DESC LIMIT 1",
+                (uid,),
+            ).fetchone()
+
+        left = total_budget - total_spent
+        top_str = f"\n🏆 Найбільше витрат: {CAT_EMOJI.get(top_cat[0], '')} {top_cat[0]} ({top_cat[1]:.2f} грн)" if top_cat and top_cat[1] > 0 else ""
+
+        ikb = types.InlineKeyboardMarkup(row_width=1)
+        if left > 0:
+            ikb.add(
+                types.InlineKeyboardButton(f"🪙 Відкласти {left:.2f} грн у скарбничку", callback_data="reset:piggy"),
+                types.InlineKeyboardButton("🔄 Просто обнулити витрати", callback_data="reset:zero"),
+                types.InlineKeyboardButton("❌ Скасувати", callback_data="reset:no"),
+            )
+        else:
+            ikb.add(
+                types.InlineKeyboardButton("✅ Так, перезапустити", callback_data="reset:zero"),
+                types.InlineKeyboardButton("❌ Скасувати", callback_data="reset:no"),
+            )
+        bot.answer_callback_query(call.id)
+        bot.send_message(
+            call.message.chat.id,
+            f"🔄 Підсумок циклу ({cycle_days or 3} дн.):\n"
+            f"Витрачено: {total_spent:.2f} / {total_budget:.2f} грн\n"
+            f"Залишок: {left:.2f} грн{top_str}\n\n"
+            "Як перезапустити бюджет?",
+            reply_markup=ikb,
+        )
+
+    elif data in ("reset:zero", "reset:piggy"):
+        with get_conn() as conn:
+            total_budget, total_spent, cycle_days = conn.execute(
+                "SELECT total_budget, total_spent, cycle_days FROM user_budget WHERE user_id = ?",
+                (uid,),
+            ).fetchone()
+            left = max(0.0, total_budget - total_spent)
+
+            if data == "reset:piggy":
+                conn.execute(
+                    "UPDATE user_budget SET piggy_bank = piggy_bank + ?, total_spent = 0, cycle_start = ? WHERE user_id = ?",
+                    (left, datetime.now().isoformat(), uid),
+                )
+                msg = f"🪙 {left:.2f} грн додано в скарбничку! Новий цикл на {cycle_days or 3} дн. розпочато."
+            else:
+                conn.execute(
+                    "UPDATE user_budget SET total_spent = 0, cycle_start = ? WHERE user_id = ?",
+                    (datetime.now().isoformat(), uid),
+                )
+                msg = f"🔄 Новий цикл на {cycle_days or 3} дн. розпочато! Усі витрати обнулено."
+
+            conn.execute("UPDATE categories SET spent = 0 WHERE user_id = ?", (uid,))
+            sync_total_budget(conn, uid)
+
+        bot.answer_callback_query(call.id, "Готово!")
+        bot.edit_message_text(msg, call.message.chat.id, call.message.message_id)
+
+    elif data == "reset:no":
+        bot.answer_callback_query(call.id, "Скасовано")
+        bot.edit_message_text("❌ Перезапуск скасовано.", call.message.chat.id, call.message.message_id)
+
+    elif data == "menu:export":
+        with get_conn() as conn:
+            rows = conn.execute(
+                "SELECT created_at, category, amount, note FROM transactions WHERE user_id = ? ORDER BY id DESC",
+                (uid,),
+            ).fetchall()
+        bot.answer_callback_query(call.id)
+        if not rows:
+            bot.send_message(call.message.chat.id, "Поки немає витрат для експорту.")
+            return
+
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["Дата", "Категорія", "Сума (грн)", "Нотатка"])
+        for created_at, cat, amount, note in rows:
+            writer.writerow([created_at[:16].replace("T", " "), cat, f"{amount:.2f}", note])
+
+        bio = io.BytesIO(buf.getvalue().encode("utf-8-sig"))
+        bio.name = f"sknara_{datetime.now().strftime('%Y-%m-%d')}.csv"
+        bot.send_document(call.message.chat.id, bio, caption="📤 Експорт твоїх витрат")
+
+    elif data == "undo:last":
+        with get_conn() as conn:
+            last = conn.execute(
+                "SELECT id, category, amount, note FROM transactions WHERE user_id = ? ORDER BY id DESC LIMIT 1",
+                (uid,),
+            ).fetchone()
+            if not last:
+                bot.answer_callback_query(call.id, "Немає чого скасовувати")
+                return
+            tx_id, cat, amount, note = last
+            conn.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
+            conn.execute(
+                "UPDATE categories SET spent = MAX(0, spent - ?) WHERE user_id = ? AND name = ?",
+                (amount, uid, cat),
+            )
+            conn.execute(
+                "UPDATE user_budget SET total_spent = MAX(0, total_spent - ?), bank_balance = bank_balance + ? WHERE user_id = ?",
+                (amount, amount, uid),
+            )
+        bot.answer_callback_query(call.id, "Скасовано!")
+        note_str = f" ({note})" if note else ""
+        bot.edit_message_text(
+            f"↩️ Скасовано останню витрату: {CAT_EMOJI.get(cat, '')} {cat} — {amount:.2f} грн{note_str}",
+            call.message.chat.id,
+            call.message.message_id,
+        )
+
+    elif data.startswith("exp:"):
         cat = data.split(":", 1)[1]
         user_states[uid] = {"action": "wait_expense_amount", "category": cat}
         bot.answer_callback_query(call.id)
         bot.send_message(
             call.message.chat.id,
-            f"{CAT_EMOJI.get(cat, '')} Скільки витратили на «{cat}»? (введи число)",
+            f"{CAT_EMOJI.get(cat, '')} Скільки витратили на «{cat}»? (введи число або «число нотатка»)",
         )
 
     elif data.startswith("setb:"):
         target = data.split(":", 1)[1]
         user_states[uid] = {"action": "wait_budget_amount", "target": target}
-        label = "загальний бюджет" if target == "total" else f"ліміт для «{target}»"
         bot.answer_callback_query(call.id)
-        bot.send_message(call.message.chat.id, f"Введи суму для {label} (грн):")
+        bot.send_message(call.message.chat.id, f"Введи ліміт для «{CAT_EMOJI.get(target, '')} {target}» (грн):")
 
     elif data.startswith("days:"):
         days = int(data.split(":", 1)[1])
         user_states.pop(uid, None)
         with get_conn() as conn:
-            conn.execute(
-                "UPDATE user_budget SET cycle_days = ? WHERE user_id = ?",
-                (days, uid),
-            )
+            conn.execute("UPDATE user_budget SET cycle_days = ? WHERE user_id = ?", (days, uid))
         bot.answer_callback_query(call.id, f"Встановлено {days} дн.")
         bot.edit_message_text(
             f"📅 Період бюджету оновлено: {days} дн.",
             call.message.chat.id,
             call.message.message_id,
         )
-
-    elif data == "reset:yes":
-        with get_conn() as conn:
-            conn.execute(
-                "UPDATE user_budget SET total_spent = 0, cycle_start = ? WHERE user_id = ?",
-                (datetime.now().isoformat(), uid),
-            )
-            conn.execute("UPDATE categories SET spent = 0 WHERE user_id = ?", (uid,))
-            cycle_days = conn.execute(
-                "SELECT cycle_days FROM user_budget WHERE user_id = ?", (uid,)
-            ).fetchone()[0] or 3
-        bot.answer_callback_query(call.id, "Перезапущено!")
-        bot.edit_message_text(
-            f"🔄 Новий цикл на {cycle_days} дн. розпочато! Усі витрати обнулено.",
-            call.message.chat.id,
-            call.message.message_id,
-        )
-
-    elif data == "reset:no":
-        bot.answer_callback_query(call.id, "Скасовано")
-        bot.edit_message_text("❌ Перезапуск скасовано.", call.message.chat.id, call.message.message_id)
 
 
 @bot.message_handler(func=lambda m: bool(m.text))
@@ -352,13 +552,33 @@ def handle_text(message):
                 return
             user_states.pop(uid, None)
             with get_conn() as conn:
-                conn.execute(
-                    "UPDATE user_budget SET cycle_days = ? WHERE user_id = ?",
-                    (days, uid),
-                )
+                conn.execute("UPDATE user_budget SET cycle_days = ? WHERE user_id = ?", (days, uid))
+            bot.reply_to(message, f"📅 Період бюджету оновлено: {days} дн.", reply_markup=main_keyboard())
+            return
+
+        if action == "wait_expense_amount":
+            parts = text.split(maxsplit=1)
+            amount = parse_amount(parts[0])
+            if amount is None:
+                bot.reply_to(message, "Введи коректне число більше за 0, наприклад: 250 або 250 обід")
+                return
+            note = parts[1].strip() if len(parts) > 1 else ""
+            user_states.pop(uid, None)
+            bot.reply_to(message, apply_expense(uid, state["category"], amount, note), reply_markup=main_keyboard())
+            return
+
+        if action == "wait_bank_set":
+            try:
+                val = float(text.replace(",", "."))
+            except ValueError:
+                bot.reply_to(message, "Введи коректне число, наприклад: 15000")
+                return
+            user_states.pop(uid, None)
+            with get_conn() as conn:
+                conn.execute("UPDATE user_budget SET bank_balance = ? WHERE user_id = ?", (val, uid))
             bot.reply_to(
                 message,
-                f"📅 Період бюджету оновлено: {days} дн.",
+                f"🏦 Баланс банку оновлено: {val:.2f} грн",
                 reply_markup=main_keyboard(),
             )
             return
@@ -370,24 +590,34 @@ def handle_text(message):
 
         user_states.pop(uid, None)
 
-        if action == "wait_expense_amount":
-            reply = apply_expense(uid, state["category"], amount)
-            bot.reply_to(message, reply, reply_markup=main_keyboard())
-            return
-
-        if action == "wait_income":
+        if action == "wait_cat_income":
+            cat = state["category"]
             with get_conn() as conn:
                 conn.execute(
-                    "UPDATE user_budget SET total_budget = total_budget + ? WHERE user_id = ?",
-                    (amount, uid),
+                    "UPDATE categories SET budget = budget + ? WHERE user_id = ? AND name = ?",
+                    (amount, uid, cat),
                 )
-                total_budget, total_spent = conn.execute(
-                    "SELECT total_budget, total_spent FROM user_budget WHERE user_id = ?",
-                    (uid,),
-                ).fetchone()
+                total = sync_total_budget(conn, uid)
             bot.reply_to(
                 message,
-                f"💵 Додано {amount:.2f} грн.\n💰 Загальний залишок: {total_budget - total_spent:.2f} / {total_budget:.2f} грн",
+                f"💵 Додано +{amount:.2f} грн до «{CAT_EMOJI.get(cat, '')} {cat}».\n"
+                f"💰 Новий загальний бюджет циклу: {total:.2f} грн",
+                reply_markup=main_keyboard(),
+            )
+            return
+
+        if action == "wait_bank_add":
+            with get_conn() as conn:
+                conn.execute(
+                    "UPDATE user_budget SET bank_balance = bank_balance + ? WHERE user_id = ?",
+                    (amount, uid),
+                )
+                bank_balance = conn.execute(
+                    "SELECT bank_balance FROM user_budget WHERE user_id = ?", (uid,)
+                ).fetchone()[0]
+            bot.reply_to(
+                message,
+                f"🏦 Зараховано {amount:.2f} грн у банк.\nПоточний баланс банку: {bank_balance:.2f} грн",
                 reply_markup=main_keyboard(),
             )
             return
@@ -395,37 +625,34 @@ def handle_text(message):
         if action == "wait_budget_amount":
             target = state["target"]
             with get_conn() as conn:
-                if target == "total":
-                    conn.execute(
-                        "UPDATE user_budget SET total_budget = ? WHERE user_id = ?",
-                        (amount, uid),
-                    )
-                    cycle_days = conn.execute(
-                        "SELECT cycle_days FROM user_budget WHERE user_id = ?", (uid,)
-                    ).fetchone()[0] or 3
-                    msg = f"💰 Загальний бюджет на {cycle_days} дн. встановлено: {amount:.2f} грн"
-                else:
-                    conn.execute(
-                        "UPDATE categories SET budget = ? WHERE user_id = ? AND name = ?",
-                        (amount, uid, target),
-                    )
-                    msg = f"{CAT_EMOJI.get(target, '📂')} Ліміт для «{target}» встановлено: {amount:.2f} грн"
-            bot.reply_to(message, msg, reply_markup=main_keyboard())
+                conn.execute(
+                    "UPDATE categories SET budget = ? WHERE user_id = ? AND name = ?",
+                    (amount, uid, target),
+                )
+                total = sync_total_budget(conn, uid)
+            bot.reply_to(
+                message,
+                f"{CAT_EMOJI.get(target, '📂')} Ліміт для «{target}» встановлено: {amount:.2f} грн\n"
+                f"💰 Загальний бюджет циклу тепер: {total:.2f} грн",
+                reply_markup=main_keyboard(),
+            )
             return
 
-    m1 = re.match(r"^(\d+(?:[.,]\d+)?)\s+(.+)$", text)
-    m2 = re.match(r"^(.+?)\s+(\d+(?:[.,]\d+)?)$", text)
+    m1 = re.match(r"^(\d+(?:[.,]\d+)?)\s+(\S+)(?:\s+(.+))?$", text)
+    m2 = re.match(r"^(\S+)\s+(\d+(?:[.,]\d+)?)(?:\s+(.+))?$", text)
 
     if m1:
         amount = parse_amount(m1.group(1))
         cat_input = m1.group(2).strip().lower()
+        note = (m1.group(3) or "").strip()
     elif m2:
         cat_input = m2.group(1).strip().lower()
         amount = parse_amount(m2.group(2))
+        note = (m2.group(3) or "").strip()
     else:
         bot.reply_to(
             message,
-            "Обери дію на панелі або напиши витрату, наприклад: 150 їжа",
+            "Обери дію на панелі або напиши витрату, наприклад: 150 їжа шаурма",
             reply_markup=main_keyboard(),
         )
         return
@@ -441,7 +668,7 @@ def handle_text(message):
         )
         return
 
-    bot.reply_to(message, apply_expense(uid, cat_input, amount), reply_markup=main_keyboard())
+    bot.reply_to(message, apply_expense(uid, cat_input, amount, note), reply_markup=main_keyboard())
 
 
 if __name__ == "__main__":
