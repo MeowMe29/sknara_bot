@@ -32,9 +32,9 @@ WEEKEND_TEMPLATE = {
     "аптеки": 0.0,
 }
 WEEKEND_TICKETS_TOTAL = 320.0  # 160 грн Пт + 160 грн Нд
+WEEKEND_SUNDAY_LIMIT = 100.0
 
 BTN_EXPENSES = "💸 Витрати"
-BTN_INCOME = "💵 Надходження"
 BTN_HISTORY = "📜 Історія"
 BTN_SETTINGS = "⚙️ Налаштування"
 
@@ -124,7 +124,7 @@ def sync_total_budget(conn, user_id: int) -> float:
 
 def main_keyboard():
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    kb.row(BTN_EXPENSES, BTN_INCOME)
+    kb.row(BTN_EXPENSES)
     kb.row(BTN_HISTORY, BTN_SETTINGS)
     return kb
 
@@ -153,29 +153,26 @@ def progress_bar(spent: float, budget: float, width: int = 8) -> str:
     return f"{'█' * filled}{'░' * (width - filled)} {pct}%"
 
 
-def weekend_guidance(total_budget: float, total_left: float, road_spent: float) -> list:
+def weekend_guidance(total_left: float, road_spent: float) -> list:
     tickets_left = max(0.0, WEEKEND_TICKETS_TOTAL - road_spent)
     free_left = max(0.0, total_left - tickets_left)
-    sunday_target = total_budget * 0.10
+    sunday_target = WEEKEND_SUNDAY_LIMIT
     weekday = datetime.now().weekday()  # 4=Пт, 5=Сб, 6=Нд
 
-    lines = [
-        f"🎫 Резерв на квитки: {tickets_left:.0f} грн (з 320 грн: Пт 160 + Нд 160)",
-        f"💵 Вільний залишок (без квитків): {free_left:.2f} грн",
-    ]
     if weekday == 4:  # П'ятниця
         fri_sat = max(0.0, free_left - sunday_target)
-        lines.append(f"📆 Сьогодні (Пт): ~{fri_sat / 2:.0f} грн/день (Пт+Сб: {fri_sat:.0f} грн)")
-        lines.append(f"🌅 На неділю відкладено (10%): {sunday_target:.0f} грн")
+        return [
+            f"📆 Сьогодні (Пт): ~{fri_sat / 2:.0f} грн/день (Пт+Сб: {fri_sat:.0f} грн)",
+            f"🌅 На неділю відкладено: {sunday_target:.0f} грн",
+        ]
     elif weekday == 5:  # Субота
         sat_left = max(0.0, free_left - sunday_target)
-        lines.append(f"📆 Сьогодні (Сб): {sat_left:.0f} грн (на неділю лишаємо {sunday_target:.0f} грн)")
+        return [f"📆 Сьогодні (Сб): {sat_left:.0f} грн (на неділю лишаємо {sunday_target:.0f} грн)"]
     elif weekday == 6:  # Неділя
-        lines.append(f"📆 Сьогодні (Нд): {free_left:.0f} грн (орієнтир 10% = {sunday_target:.0f} грн)")
+        return [f"📆 Сьогодні (Нд): {free_left:.0f} грн (ліміт: {sunday_target:.0f} грн)"]
     else:
         fri_sat = max(0.0, free_left - sunday_target)
-        lines.append(f"📆 План Пт–Сб: ~{fri_sat / 2:.0f} грн/день | Нд (10%): {sunday_target:.0f} грн")
-    return lines
+        return [f"📆 План Пт–Сб: ~{fri_sat / 2:.0f} грн/день | Нд: {sunday_target:.0f} грн"]
 
 
 def apply_expense(user_id: int, category: str, amount: float, note: str = ""):
@@ -217,15 +214,56 @@ def apply_expense(user_id: int, category: str, amount: float, note: str = ""):
     return reply
 
 
+def apply_transfer(user_id: int, from_cat: str, to_cat: str, amount: float) -> str:
+    if from_cat == to_cat:
+        return "⚠️ Не можна перевести кошти в ту саму категорію."
+
+    with get_conn() as conn:
+        from_budget, from_spent = conn.execute(
+            "SELECT budget, spent FROM categories WHERE user_id = ? AND name = ?",
+            (user_id, from_cat),
+        ).fetchone()
+        if from_budget < amount:
+            return f"⚠️ У «{CAT_EMOJI.get(from_cat, '')} {from_cat}» ліміт лише {from_budget:.2f} грн — не вистачає для переказу."
+
+        conn.execute(
+            "UPDATE categories SET budget = budget - ? WHERE user_id = ? AND name = ?",
+            (amount, user_id, from_cat),
+        )
+        conn.execute(
+            "UPDATE categories SET budget = budget + ? WHERE user_id = ? AND name = ?",
+            (amount, user_id, to_cat),
+        )
+        sync_total_budget(conn, user_id)
+
+        new_from_b, new_from_s = conn.execute(
+            "SELECT budget, spent FROM categories WHERE user_id = ? AND name = ?",
+            (user_id, from_cat),
+        ).fetchone()
+        new_to_b, new_to_s = conn.execute(
+            "SELECT budget, spent FROM categories WHERE user_id = ? AND name = ?",
+            (user_id, to_cat),
+        ).fetchone()
+
+    return (
+        f"🔀 Переведено {amount:.2f} грн: {CAT_EMOJI[from_cat]} {from_cat} → {CAT_EMOJI[to_cat]} {to_cat}\n"
+        f"{CAT_EMOJI[from_cat]} {from_cat}: залишок {new_from_b - new_from_s:.2f} / {new_from_b:.2f} грн\n"
+        f"{CAT_EMOJI[to_cat]} {to_cat}: залишок {new_to_b - new_to_s:.2f} / {new_to_b:.2f} грн"
+    )
+
+
 @bot.message_handler(commands=["start", "help"])
 def cmd_start(message):
     ensure_user(message.from_user.id)
     user_states.pop(message.from_user.id, None)
     bot.send_message(
         message.chat.id,
-        "Привіт! Панель управління оновлено.\n"
-        "Пиши витрату у форматі «180 їжа» або «180 їжа шаурма», "
-        "або користуйся кнопками нижче.",
+        "Привіт! Панель управління оновлено.\n\n"
+        "Швидкі команди текстом:\n"
+        "• `180 їжа шаурма` — витрата\n"
+        "• `+200 їжа` або `+5000 банк` — надходження\n"
+        "• `100 маркет-паби` — переказ між категоріями",
+        parse_mode="Markdown",
         reply_markup=main_keyboard(),
     )
 
@@ -260,7 +298,7 @@ def btn_expenses(message):
     if cycle_mode == "weekend":
         header_time = "🏖 Режим: Вихідні (Пт–Нд)"
         road_spent = cat_map.get("дорога", (0, 0))[1]
-        guidance_lines = weekend_guidance(total_budget, total_left, road_spent)
+        guidance_lines = weekend_guidance(total_left, road_spent)
     else:
         if rem.total_seconds() > 0:
             header_time = f"⏳ До кінця циклу: {rem.days} дн. {rem.seconds // 3600} год. (з {cycle_days} дн.)"
@@ -294,23 +332,6 @@ def btn_expenses(message):
     )
 
     bot.send_message(message.chat.id, "\n".join(lines), reply_markup=ikb)
-
-
-@bot.message_handler(func=lambda m: m.text == BTN_INCOME)
-def btn_income(message):
-    uid = message.from_user.id
-    ensure_user(uid)
-    user_states.pop(uid, None)
-
-    ikb = types.InlineKeyboardMarkup(row_width=2)
-    ikb.add(types.InlineKeyboardButton("🏦 У банк (зарплата)", callback_data="bank:add"))
-    ikb.add(
-        *[
-            types.InlineKeyboardButton(f"{CAT_EMOJI[c]} +{c}", callback_data=f"inc:{c}")
-            for c in CATEGORIES
-        ]
-    )
-    bot.send_message(message.chat.id, "💵 Куди додати надходження?", reply_markup=ikb)
 
 
 @bot.message_handler(func=lambda m: m.text == BTN_HISTORY)
@@ -351,6 +372,8 @@ def btn_settings(message):
     ikb.add(
         types.InlineKeyboardButton("💰 Бюджет (ліміти)", callback_data="menu:budget"),
         types.InlineKeyboardButton("🏦 Банк (зарплата)", callback_data="menu:bank"),
+        types.InlineKeyboardButton("💵 Надходження", callback_data="menu:income"),
+        types.InlineKeyboardButton("🔀 Перерозподіл", callback_data="menu:transfer"),
         types.InlineKeyboardButton("📅 Кількість днів", callback_data="menu:days"),
         types.InlineKeyboardButton("🔄 Перезапустити бюджет", callback_data="menu:reset"),
         types.InlineKeyboardButton("📤 Експорт CSV", callback_data="menu:export"),
@@ -377,6 +400,51 @@ def handle_callbacks(call):
             f"💰 Загальний бюджет автоматично рахується з категорій (зараз: {total_budget:.2f} грн).\n"
             "Обери категорію, щоб змінити її ліміт:",
             reply_markup=ikb,
+        )
+
+    elif data == "menu:income":
+        ikb = types.InlineKeyboardMarkup(row_width=2)
+        ikb.add(types.InlineKeyboardButton("🏦 У банк (зарплата)", callback_data="bank:add"))
+        ikb.add(*[types.InlineKeyboardButton(f"{CAT_EMOJI[c]} +{c}", callback_data=f"inc:{c}") for c in CATEGORIES])
+        bot.answer_callback_query(call.id)
+        bot.send_message(call.message.chat.id, "💵 Куди додати надходження?", reply_markup=ikb)
+
+    elif data == "menu:transfer":
+        ikb = types.InlineKeyboardMarkup(row_width=2)
+        ikb.add(*[types.InlineKeyboardButton(f"{CAT_EMOJI[c]} {c}", callback_data=f"tfrom:{c}") for c in CATEGORIES])
+        bot.answer_callback_query(call.id)
+        bot.send_message(call.message.chat.id, "🔀 З якої категорії перевести кошти?", reply_markup=ikb)
+
+    elif data.startswith("tfrom:"):
+        from_cat = data.split(":", 1)[1]
+        ikb = types.InlineKeyboardMarkup(row_width=2)
+        ikb.add(
+            *[
+                types.InlineKeyboardButton(f"{CAT_EMOJI[c]} {c}", callback_data=f"tto:{from_cat}:{c}")
+                for c in CATEGORIES if c != from_cat
+            ]
+        )
+        bot.answer_callback_query(call.id)
+        bot.send_message(
+            call.message.chat.id,
+            f"🔀 Куди перевести кошти з «{CAT_EMOJI[from_cat]} {from_cat}»?",
+            reply_markup=ikb,
+        )
+
+    elif data.startswith("tto:"):
+        _, from_cat, to_cat = data.split(":", 2)
+        with get_conn() as conn:
+            b, s = conn.execute(
+                "SELECT budget, spent FROM categories WHERE user_id = ? AND name = ?",
+                (uid, from_cat),
+            ).fetchone()
+        user_states[uid] = {"action": "wait_transfer_amount", "from_cat": from_cat, "to_cat": to_cat}
+        bot.answer_callback_query(call.id)
+        bot.send_message(
+            call.message.chat.id,
+            f"🔀 Переказ: {CAT_EMOJI[from_cat]} {from_cat} → {CAT_EMOJI[to_cat]} {to_cat}\n"
+            f"Ліміт «{from_cat}»: {b:.2f} грн (залишок: {b - s:.2f} грн)\n"
+            "Введи суму переказу (грн):",
         )
 
     elif data == "menu:bank":
@@ -455,12 +523,12 @@ def handle_callbacks(call):
         bot.edit_message_text(
             f"🏖 Режим «Вихідні (Пт–Нд)» увімкнено!\n"
             f"💰 Бюджет за шаблоном: {total:.0f} грн\n"
-            "• 🚗 дорога: 370 грн (з них 320 грн на квитки Пт і Нд)\n"
+            "• 🚗 дорога: 370 грн\n"
             "• 🛒 маркет: 500 грн\n"
             "• 🍔 їжа: 300 грн\n"
             "• 🍺 паби: 330 грн\n"
             "• 📦 інше: 100 грн\n"
-            "• 🌅 на неділю відкладено 10% (160 грн)\n\n"
+            "• 🌅 на неділю відкладено 100 грн\n\n"
             "Якщо починаєш вихідні з чистого аркуша — натисни «🔄 Перезапустити бюджет».",
             call.message.chat.id,
             call.message.message_id,
@@ -670,6 +738,11 @@ def handle_text(message):
 
         user_states.pop(uid, None)
 
+        if action == "wait_transfer_amount":
+            reply = apply_transfer(uid, state["from_cat"], state["to_cat"], amount)
+            bot.reply_to(message, reply, reply_markup=main_keyboard())
+            return
+
         if action == "wait_cat_income":
             cat = state["category"]
             with get_conn() as conn:
@@ -718,6 +791,69 @@ def handle_text(message):
             )
             return
 
+    # 1. Надходження текстом: "+200 їжа" або "+5000 банк"
+    m_plus = re.match(r"^\+\s*(\d+(?:[.,]\d+)?)\s+(\S+)$", text)
+    if m_plus:
+        amount = parse_amount(m_plus.group(1))
+        target = m_plus.group(2).strip().lower()
+        if amount is None:
+            bot.reply_to(message, "Сума має бути більшою за 0.")
+            return
+        if target == "банк":
+            with get_conn() as conn:
+                conn.execute(
+                    "UPDATE user_budget SET bank_balance = bank_balance + ? WHERE user_id = ?",
+                    (amount, uid),
+                )
+                bank_balance = conn.execute(
+                    "SELECT bank_balance FROM user_budget WHERE user_id = ?", (uid,)
+                ).fetchone()[0]
+            bot.reply_to(
+                message,
+                f"🏦 Зараховано +{amount:.2f} грн у банк.\nПоточний баланс банку: {bank_balance:.2f} грн",
+                reply_markup=main_keyboard(),
+            )
+            return
+        target = CAT_ALIASES.get(target, target)
+        if target not in CATEGORIES:
+            bot.reply_to(
+                message,
+                f"Невідома категорія «{target}».\nДоступні: {', '.join(CATEGORIES)}, банк",
+            )
+            return
+        with get_conn() as conn:
+            conn.execute(
+                "UPDATE categories SET budget = budget + ? WHERE user_id = ? AND name = ?",
+                (amount, uid, target),
+            )
+            total = sync_total_budget(conn, uid)
+        bot.reply_to(
+            message,
+            f"💵 Додано +{amount:.2f} грн до «{CAT_EMOJI.get(target, '')} {target}».\n"
+            f"💰 Новий загальний бюджет циклу: {total:.2f} грн",
+            reply_markup=main_keyboard(),
+        )
+        return
+
+    # 2. Перерозподіл текстом: "100 маркет-паби"
+    m_tr = re.match(r"^(\d+(?:[.,]\d+)?)\s+(\S+?)\s*-\s*(\S+)$", text)
+    if m_tr:
+        amount = parse_amount(m_tr.group(1))
+        from_cat = CAT_ALIASES.get(m_tr.group(2).strip().lower(), m_tr.group(2).strip().lower())
+        to_cat = CAT_ALIASES.get(m_tr.group(3).strip().lower(), m_tr.group(3).strip().lower())
+        if amount is None:
+            bot.reply_to(message, "Сума має бути більшою за 0.")
+            return
+        if from_cat not in CATEGORIES or to_cat not in CATEGORIES:
+            bot.reply_to(
+                message,
+                f"Перевір назви категорій.\nДоступні: {', '.join(CATEGORIES)}",
+            )
+            return
+        bot.reply_to(message, apply_transfer(uid, from_cat, to_cat, amount), reply_markup=main_keyboard())
+        return
+
+    # 3. Витрата текстом: "150 їжа [нотатка]" або "їжа 150 [нотатка]"
     m1 = re.match(r"^(\d+(?:[.,]\d+)?)\s+(\S+)(?:\s+(.+))?$", text)
     m2 = re.match(r"^(\S+)\s+(\d+(?:[.,]\d+)?)(?:\s+(.+))?$", text)
 
@@ -732,7 +868,7 @@ def handle_text(message):
     else:
         bot.reply_to(
             message,
-            "Обери дію на панелі або напиши витрату, наприклад: 150 їжа шаурма",
+            "Обери дію на панелі або напиши:\n• 150 їжа шаурма\n• +200 їжа / +5000 банк\n• 100 маркет-паби",
             reply_markup=main_keyboard(),
         )
         return
