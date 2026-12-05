@@ -20,6 +20,18 @@ CAT_EMOJI = {
     "аптеки": "💊",
     "інше": "📦",
 }
+CAT_ALIASES = {
+    "транспорт": "дорога",
+}
+WEEKEND_TEMPLATE = {
+    "дорога": 370.0,
+    "їжа": 300.0,
+    "маркет": 500.0,
+    "паби": 330.0,
+    "інше": 100.0,
+    "аптеки": 0.0,
+}
+WEEKEND_TICKETS_TOTAL = 320.0  # 160 грн Пт + 160 грн Нд
 
 BTN_EXPENSES = "💸 Витрати"
 BTN_INCOME = "💵 Надходження"
@@ -44,7 +56,8 @@ def init_db():
                 cycle_start TEXT,
                 cycle_days INTEGER DEFAULT 3,
                 bank_balance REAL DEFAULT 0,
-                piggy_bank REAL DEFAULT 0
+                piggy_bank REAL DEFAULT 0,
+                cycle_mode TEXT DEFAULT 'custom'
             )
         """)
         cols = [r[1] for r in conn.execute("PRAGMA table_info(user_budget)").fetchall()]
@@ -54,6 +67,8 @@ def init_db():
             conn.execute("ALTER TABLE user_budget ADD COLUMN bank_balance REAL DEFAULT 0")
         if "piggy_bank" not in cols:
             conn.execute("ALTER TABLE user_budget ADD COLUMN piggy_bank REAL DEFAULT 0")
+        if "cycle_mode" not in cols:
+            conn.execute("ALTER TABLE user_budget ADD COLUMN cycle_mode TEXT DEFAULT 'custom'")
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS categories (
@@ -84,8 +99,8 @@ def ensure_user(user_id: int):
         if not row:
             conn.execute(
                 """INSERT INTO user_budget
-                   (user_id, total_budget, total_spent, cycle_start, cycle_days, bank_balance, piggy_bank)
-                   VALUES (?, 0, 0, ?, 3, 0, 0)""",
+                   (user_id, total_budget, total_spent, cycle_start, cycle_days, bank_balance, piggy_bank, cycle_mode)
+                   VALUES (?, 0, 0, ?, 3, 0, 0, 'custom')""",
                 (user_id, datetime.now().isoformat()),
             )
         for cat in CATEGORIES:
@@ -136,6 +151,31 @@ def progress_bar(spent: float, budget: float, width: int = 8) -> str:
     pct = max(0, min(100, int((spent / budget) * 100)))
     filled = min(width, round((spent / budget) * width))
     return f"{'█' * filled}{'░' * (width - filled)} {pct}%"
+
+
+def weekend_guidance(total_budget: float, total_left: float, road_spent: float) -> list:
+    tickets_left = max(0.0, WEEKEND_TICKETS_TOTAL - road_spent)
+    free_left = max(0.0, total_left - tickets_left)
+    sunday_target = total_budget * 0.10
+    weekday = datetime.now().weekday()  # 4=Пт, 5=Сб, 6=Нд
+
+    lines = [
+        f"🎫 Резерв на квитки: {tickets_left:.0f} грн (з 320 грн: Пт 160 + Нд 160)",
+        f"💵 Вільний залишок (без квитків): {free_left:.2f} грн",
+    ]
+    if weekday == 4:  # П'ятниця
+        fri_sat = max(0.0, free_left - sunday_target)
+        lines.append(f"📆 Сьогодні (Пт): ~{fri_sat / 2:.0f} грн/день (Пт+Сб: {fri_sat:.0f} грн)")
+        lines.append(f"🌅 На неділю відкладено (10%): {sunday_target:.0f} грн")
+    elif weekday == 5:  # Субота
+        sat_left = max(0.0, free_left - sunday_target)
+        lines.append(f"📆 Сьогодні (Сб): {sat_left:.0f} грн (на неділю лишаємо {sunday_target:.0f} грн)")
+    elif weekday == 6:  # Неділя
+        lines.append(f"📆 Сьогодні (Нд): {free_left:.0f} грн (орієнтир 10% = {sunday_target:.0f} грн)")
+    else:
+        fri_sat = max(0.0, free_left - sunday_target)
+        lines.append(f"📆 План Пт–Сб: ~{fri_sat / 2:.0f} грн/день | Нд (10%): {sunday_target:.0f} грн")
+    return lines
 
 
 def apply_expense(user_id: int, category: str, amount: float, note: str = ""):
@@ -197,8 +237,8 @@ def btn_expenses(message):
     user_states.pop(uid, None)
 
     with get_conn() as conn:
-        total_budget, total_spent, cycle_start, cycle_days, bank_balance, piggy_bank = conn.execute(
-            """SELECT total_budget, total_spent, cycle_start, cycle_days, bank_balance, piggy_bank
+        total_budget, total_spent, cycle_start, cycle_days, bank_balance, piggy_bank, cycle_mode = conn.execute(
+            """SELECT total_budget, total_spent, cycle_start, cycle_days, bank_balance, piggy_bank, cycle_mode
                FROM user_budget WHERE user_id = ?""",
             (uid,),
         ).fetchone()
@@ -208,6 +248,7 @@ def btn_expenses(message):
         ).fetchall()
 
     cycle_days = cycle_days or 3
+    cycle_mode = cycle_mode or "custom"
     bank_balance = bank_balance or 0
     piggy_bank = piggy_bank or 0
     cat_map = {name: (budget, spent) for name, budget, spent in cats}
@@ -216,20 +257,23 @@ def btn_expenses(message):
     rem = end_dt - datetime.now()
     total_left = total_budget - total_spent
 
-    if rem.total_seconds() > 0:
-        days_left = rem.days
-        hours_left = rem.seconds // 3600
-        time_str = f"{days_left} дн. {hours_left} год. (з {cycle_days} дн.)"
-        days_for_avg = max(1.0, rem.total_seconds() / 86400)
-        daily_str = f"📆 Орієнтир: ~{max(0.0, total_left) / days_for_avg:.0f} грн/день"
+    if cycle_mode == "weekend":
+        header_time = "🏖 Режим: Вихідні (Пт–Нд)"
+        road_spent = cat_map.get("дорога", (0, 0))[1]
+        guidance_lines = weekend_guidance(total_budget, total_left, road_spent)
     else:
-        time_str = f"період ({cycle_days} дн.) завершився — онови в «{BTN_SETTINGS}»"
-        daily_str = "📆 Період завершено"
+        if rem.total_seconds() > 0:
+            header_time = f"⏳ До кінця циклу: {rem.days} дн. {rem.seconds // 3600} год. (з {cycle_days} дн.)"
+            days_for_avg = max(1.0, rem.total_seconds() / 86400)
+            guidance_lines = [f"📆 Орієнтир: ~{max(0.0, total_left) / days_for_avg:.0f} грн/день"]
+        else:
+            header_time = f"⏳ Період ({cycle_days} дн.) завершився — онови в «{BTN_SETTINGS}»"
+            guidance_lines = ["📆 Період завершено"]
 
     lines = [
-        f"⏳ До кінця циклу: {time_str}",
+        header_time,
         f"💰 Активний бюджет: {total_left:.2f} / {total_budget:.2f} грн",
-        daily_str,
+        *guidance_lines,
         f"🏦 Банк (загальний): {bank_balance:.2f} грн",
         f"🪙 Скарбничка: {piggy_bank:.2f} грн\n",
         "📂 Категорії:",
@@ -374,10 +418,12 @@ def handle_callbacks(call):
     elif data == "menu:days":
         user_states[uid] = {"action": "wait_days"}
         with get_conn() as conn:
-            cycle_days = conn.execute(
-                "SELECT cycle_days FROM user_budget WHERE user_id = ?", (uid,)
-            ).fetchone()[0] or 3
+            cycle_days, cycle_mode = conn.execute(
+                "SELECT cycle_days, cycle_mode FROM user_budget WHERE user_id = ?", (uid,)
+            ).fetchone()
+        mode_str = "Вихідні (Пт–Нд)" if cycle_mode == "weekend" else f"{cycle_days or 3} дн."
         ikb = types.InlineKeyboardMarkup(row_width=3)
+        ikb.add(types.InlineKeyboardButton("🏖 Вихідні (Пт–Нд)", callback_data="days:weekend"))
         ikb.add(
             types.InlineKeyboardButton("3 дні", callback_data="days:3"),
             types.InlineKeyboardButton("5 днів", callback_data="days:5"),
@@ -388,8 +434,36 @@ def handle_callbacks(call):
         bot.answer_callback_query(call.id)
         bot.send_message(
             call.message.chat.id,
-            f"📅 Поточний період: {cycle_days} дн.\nОбери варіант або напиши число (1–365):",
+            f"📅 Поточний період: {mode_str}\nОбери режим або напиши число днів (1–365):",
             reply_markup=ikb,
+        )
+
+    elif data == "days:weekend":
+        user_states.pop(uid, None)
+        with get_conn() as conn:
+            conn.execute(
+                "UPDATE user_budget SET cycle_days = 3, cycle_mode = 'weekend' WHERE user_id = ?",
+                (uid,),
+            )
+            for cat, limit_val in WEEKEND_TEMPLATE.items():
+                conn.execute(
+                    "UPDATE categories SET budget = ? WHERE user_id = ? AND name = ?",
+                    (limit_val, uid, cat),
+                )
+            total = sync_total_budget(conn, uid)
+        bot.answer_callback_query(call.id, "Режим «Вихідні» увімкнено!")
+        bot.edit_message_text(
+            f"🏖 Режим «Вихідні (Пт–Нд)» увімкнено!\n"
+            f"💰 Бюджет за шаблоном: {total:.0f} грн\n"
+            "• 🚗 дорога: 370 грн (з них 320 грн на квитки Пт і Нд)\n"
+            "• 🛒 маркет: 500 грн\n"
+            "• 🍔 їжа: 300 грн\n"
+            "• 🍺 паби: 330 грн\n"
+            "• 📦 інше: 100 грн\n"
+            "• 🌅 на неділю відкладено 10% (160 грн)\n\n"
+            "Якщо починаєш вихідні з чистого аркуша — натисни «🔄 Перезапустити бюджет».",
+            call.message.chat.id,
+            call.message.message_id,
         )
 
     elif data == "menu:reset":
@@ -526,7 +600,10 @@ def handle_callbacks(call):
         days = int(data.split(":", 1)[1])
         user_states.pop(uid, None)
         with get_conn() as conn:
-            conn.execute("UPDATE user_budget SET cycle_days = ? WHERE user_id = ?", (days, uid))
+            conn.execute(
+                "UPDATE user_budget SET cycle_days = ?, cycle_mode = 'custom' WHERE user_id = ?",
+                (days, uid),
+            )
         bot.answer_callback_query(call.id, f"Встановлено {days} дн.")
         bot.edit_message_text(
             f"📅 Період бюджету оновлено: {days} дн.",
@@ -552,7 +629,10 @@ def handle_text(message):
                 return
             user_states.pop(uid, None)
             with get_conn() as conn:
-                conn.execute("UPDATE user_budget SET cycle_days = ? WHERE user_id = ?", (days, uid))
+                conn.execute(
+                    "UPDATE user_budget SET cycle_days = ?, cycle_mode = 'custom' WHERE user_id = ?",
+                    (days, uid),
+                )
             bot.reply_to(message, f"📅 Період бюджету оновлено: {days} дн.", reply_markup=main_keyboard())
             return
 
@@ -660,6 +740,8 @@ def handle_text(message):
     if amount is None:
         bot.reply_to(message, "Сума має бути більшою за 0.")
         return
+
+    cat_input = CAT_ALIASES.get(cat_input, cat_input)
 
     if cat_input not in CATEGORIES:
         bot.reply_to(
