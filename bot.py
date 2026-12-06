@@ -31,8 +31,16 @@ WEEKEND_TEMPLATE = {
     "інше": 100.0,
     "аптеки": 0.0,
 }
-WEEKEND_TICKETS_TOTAL = 320.0  # 160 грн Пт + 160 грн Нд
+WEEKEND_TICKETS_TOTAL = 320.0
 WEEKEND_SUNDAY_LIMIT = 100.0
+
+MCC_MAP = {
+    "дорога": {4111, 4112, 4121, 4131, 4784, 5541, 5542, 7523},
+    "маркет": {5311, 5331, 5399, 5411, 5422, 5441, 5451, 5462, 5499, 5977},
+    "їжа": {5811, 5812, 5814},
+    "паби": {5813, 5921},
+    "аптеки": {5912, 8011, 8021, 8043, 8062, 8071, 8099},
+}
 
 BTN_EXPENSES = "💸 Витрати"
 BTN_HISTORY = "📜 Історія"
@@ -89,6 +97,11 @@ def init_db():
                 created_at TEXT
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS mono_seen (
+                mono_id TEXT PRIMARY KEY
+            )
+        """)
 
 
 def ensure_user(user_id: int):
@@ -120,6 +133,107 @@ def sync_total_budget(conn, user_id: int) -> float:
         (total, user_id),
     )
     return total
+
+
+def detect_category_by_mcc(mcc: int, desc: str) -> str:
+    d = desc.lower()
+    if "аптека" in d or "apteka" in d:
+        return "аптеки"
+    if any(w in d for w in ("glovo", "bolt food", "mc donald", "kfc", "пузата")):
+        return "їжа"
+    if any(w in d for w in ("uklon", "bolt", "uber", "укрзалізниця", "uz.gov")):
+        return "дорога"
+    for cat, codes in MCC_MAP.items():
+        if mcc in codes:
+            return cat
+    return "інше"
+
+
+def mono_fix_keyboard(tx_id: int, current_cat: str):
+    ikb = types.InlineKeyboardMarkup(row_width=3)
+    ikb.add(
+        *[
+            types.InlineKeyboardButton(f"{CAT_EMOJI[c]} {c}", callback_data=f"mfix:{tx_id}:{c}")
+            for c in CATEGORIES if c != current_cat
+        ]
+    )
+    ikb.add(types.InlineKeyboardButton("❌ Скасувати (не витрата)", callback_data=f"mdel:{tx_id}"))
+    return ikb
+
+
+def process_monobank_event(payload: dict):
+    if payload.get("type") != "StatementItem":
+        return
+    item = payload.get("data", {}).get("statementItem", {})
+    mono_id = item.get("id")
+    amount_kop = item.get("amount", 0)
+    if not mono_id or amount_kop == 0:
+        return
+
+    with get_conn() as conn:
+        if conn.execute("SELECT 1 FROM mono_seen WHERE mono_id = ?", (mono_id,)).fetchone():
+            return
+        row = conn.execute("SELECT user_id FROM user_budget LIMIT 1").fetchone()
+        if not row:
+            return
+        uid = row[0]
+        conn.execute("INSERT INTO mono_seen (mono_id) VALUES (?)", (mono_id,))
+
+        uah = round(abs(amount_kop) / 100.0, 2)
+        desc = (item.get("description") or "Monobank").strip()
+        mcc = int(item.get("mcc") or 0)
+
+        if amount_kop > 0:
+            conn.execute(
+                "UPDATE user_budget SET bank_balance = bank_balance + ? WHERE user_id = ?",
+                (uah, uid),
+            )
+            bank_balance = conn.execute(
+                "SELECT bank_balance FROM user_budget WHERE user_id = ?", (uid,)
+            ).fetchone()[0]
+            bot.send_message(
+                uid,
+                f"💳 Monobank: +{uah:.2f} грн ({desc})\n"
+                f"🏦 Зараховано в банк. Баланс банку: {bank_balance:.2f} грн",
+            )
+            return
+
+        cat = detect_category_by_mcc(mcc, desc)
+        conn.execute(
+            "UPDATE categories SET spent = spent + ? WHERE user_id = ? AND name = ?",
+            (uah, uid, cat),
+        )
+        conn.execute(
+            "UPDATE user_budget SET total_spent = total_spent + ?, bank_balance = bank_balance - ? WHERE user_id = ?",
+            (uah, uah, uid),
+        )
+        cur = conn.execute(
+            "INSERT INTO transactions (user_id, category, amount, note, created_at) VALUES (?, ?, ?, ?, ?)",
+            (uid, cat, uah, desc, datetime.now().isoformat()),
+        )
+        tx_id = cur.lastrowid
+
+        cat_budget, cat_spent = conn.execute(
+            "SELECT budget, spent FROM categories WHERE user_id = ? AND name = ?",
+            (uid, cat),
+        ).fetchone()
+        total_budget, total_spent, bank_balance = conn.execute(
+            "SELECT total_budget, total_spent, bank_balance FROM user_budget WHERE user_id = ?",
+            (uid,),
+        ).fetchone()
+
+    cat_left = cat_budget - cat_spent
+    total_left = total_budget - total_spent
+    emoji = CAT_EMOJI.get(cat, "📂")
+    msg = (
+        f"💳 Monobank: -{uah:.2f} грн ({desc})\n"
+        f"{emoji} Категорія: {cat} (залишок: {cat_left:.2f} грн)\n"
+        f"💰 Активний бюджет: {total_left:.2f} грн | 🏦 Банк: {bank_balance:.2f} грн"
+    )
+    if cat_left < 0 or total_left < 0:
+        msg += "\n⚠️ Увага: ліміт перевищено!"
+
+    bot.send_message(uid, msg, reply_markup=mono_fix_keyboard(tx_id, cat))
 
 
 def main_keyboard():
@@ -157,18 +271,18 @@ def weekend_guidance(total_left: float, road_spent: float) -> list:
     tickets_left = max(0.0, WEEKEND_TICKETS_TOTAL - road_spent)
     free_left = max(0.0, total_left - tickets_left)
     sunday_target = WEEKEND_SUNDAY_LIMIT
-    weekday = datetime.now().weekday()  # 4=Пт, 5=Сб, 6=Нд
+    weekday = datetime.now().weekday()
 
-    if weekday == 4:  # П'ятниця
+    if weekday == 4:
         fri_sat = max(0.0, free_left - sunday_target)
         return [
             f"📆 Сьогодні (Пт): ~{fri_sat / 2:.0f} грн/день (Пт+Сб: {fri_sat:.0f} грн)",
             f"🌅 На неділю відкладено: {sunday_target:.0f} грн",
         ]
-    elif weekday == 5:  # Субота
+    elif weekday == 5:
         sat_left = max(0.0, free_left - sunday_target)
         return [f"📆 Сьогодні (Сб): {sat_left:.0f} грн (на неділю лишаємо {sunday_target:.0f} грн)"]
-    elif weekday == 6:  # Неділя
+    elif weekday == 6:
         return [f"📆 Сьогодні (Нд): {free_left:.0f} грн (ліміт: {sunday_target:.0f} грн)"]
     else:
         fri_sat = max(0.0, free_left - sunday_target)
@@ -219,7 +333,7 @@ def apply_transfer(user_id: int, from_cat: str, to_cat: str, amount: float) -> s
         return "⚠️ Не можна перевести кошти в ту саму категорію."
 
     with get_conn() as conn:
-        from_budget, from_spent = conn.execute(
+        from_budget, _ = conn.execute(
             "SELECT budget, spent FROM categories WHERE user_id = ? AND name = ?",
             (user_id, from_cat),
         ).fetchone()
@@ -387,7 +501,81 @@ def handle_callbacks(call):
     ensure_user(uid)
     data = call.data
 
-    if data == "menu:budget":
+    if data.startswith("mfix:"):
+        _, tx_id_s, new_cat = data.split(":", 2)
+        tx_id = int(tx_id_s)
+        with get_conn() as conn:
+            tx = conn.execute(
+                "SELECT category, amount, note FROM transactions WHERE id = ? AND user_id = ?",
+                (tx_id, uid),
+            ).fetchone()
+            if not tx:
+                bot.answer_callback_query(call.id, "Запис не знайдено")
+                return
+            old_cat, amount, desc = tx
+            if old_cat != new_cat:
+                conn.execute(
+                    "UPDATE categories SET spent = MAX(0, spent - ?) WHERE user_id = ? AND name = ?",
+                    (amount, uid, old_cat),
+                )
+                conn.execute(
+                    "UPDATE categories SET spent = spent + ? WHERE user_id = ? AND name = ?",
+                    (amount, uid, new_cat),
+                )
+                conn.execute("UPDATE transactions SET category = ? WHERE id = ?", (new_cat, tx_id))
+
+            cat_budget, cat_spent = conn.execute(
+                "SELECT budget, spent FROM categories WHERE user_id = ? AND name = ?",
+                (uid, new_cat),
+            ).fetchone()
+            total_budget, total_spent, bank_balance = conn.execute(
+                "SELECT total_budget, total_spent, bank_balance FROM user_budget WHERE user_id = ?",
+                (uid,),
+            ).fetchone()
+
+        cat_left = cat_budget - cat_spent
+        total_left = total_budget - total_spent
+        emoji = CAT_EMOJI.get(new_cat, "📂")
+        bot.answer_callback_query(call.id, f"Змінено на «{new_cat}»")
+        bot.edit_message_text(
+            f"💳 Monobank: -{amount:.2f} грн ({desc})\n"
+            f"{emoji} Категорія: {new_cat} (залишок: {cat_left:.2f} грн)\n"
+            f"💰 Активний бюджет: {total_left:.2f} грн | 🏦 Банк: {bank_balance:.2f} грн",
+            call.message.chat.id,
+            call.message.message_id,
+            reply_markup=mono_fix_keyboard(tx_id, new_cat),
+        )
+        return
+
+    elif data.startswith("mdel:"):
+        tx_id = int(data.split(":", 1)[1])
+        with get_conn() as conn:
+            tx = conn.execute(
+                "SELECT category, amount, note FROM transactions WHERE id = ? AND user_id = ?",
+                (tx_id, uid),
+            ).fetchone()
+            if not tx:
+                bot.answer_callback_query(call.id, "Уже скасовано")
+                return
+            cat, amount, desc = tx
+            conn.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
+            conn.execute(
+                "UPDATE categories SET spent = MAX(0, spent - ?) WHERE user_id = ? AND name = ?",
+                (amount, uid, cat),
+            )
+            conn.execute(
+                "UPDATE user_budget SET total_spent = MAX(0, total_spent - ?), bank_balance = bank_balance + ? WHERE user_id = ?",
+                (amount, amount, uid),
+            )
+        bot.answer_callback_query(call.id, "Скасовано")
+        bot.edit_message_text(
+            f"❌ Операцію Monobank (-{amount:.2f} грн, {desc}) скасовано — у бюджеті не враховано.",
+            call.message.chat.id,
+            call.message.message_id,
+        )
+        return
+
+    elif data == "menu:budget":
         with get_conn() as conn:
             total_budget = conn.execute(
                 "SELECT total_budget FROM user_budget WHERE user_id = ?", (uid,)
@@ -791,7 +979,6 @@ def handle_text(message):
             )
             return
 
-    # 1. Надходження текстом: "+200 їжа" або "+5000 банк"
     m_plus = re.match(r"^\+\s*(\d+(?:[.,]\d+)?)\s+(\S+)$", text)
     if m_plus:
         amount = parse_amount(m_plus.group(1))
@@ -835,7 +1022,6 @@ def handle_text(message):
         )
         return
 
-    # 2. Перерозподіл текстом: "100 маркет-паби"
     m_tr = re.match(r"^(\d+(?:[.,]\d+)?)\s+(\S+?)\s*-\s*(\S+)$", text)
     if m_tr:
         amount = parse_amount(m_tr.group(1))
@@ -853,7 +1039,6 @@ def handle_text(message):
         bot.reply_to(message, apply_transfer(uid, from_cat, to_cat, amount), reply_markup=main_keyboard())
         return
 
-    # 3. Витрата текстом: "150 їжа [нотатка]" або "їжа 150 [нотатка]"
     m1 = re.match(r"^(\d+(?:[.,]\d+)?)\s+(\S+)(?:\s+(.+))?$", text)
     m2 = re.match(r"^(\S+)\s+(\d+(?:[.,]\d+)?)(?:\s+(.+))?$", text)
 
