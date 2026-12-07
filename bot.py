@@ -4,12 +4,14 @@ import os
 import re
 import sqlite3
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 import telebot
 from telebot import types
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TOKEN = os.environ.get("BOT_TOKEN", "")
 DB_PATH = os.path.join(BASE_DIR, "expenses.db")
+KYIV_TZ = ZoneInfo("Europe/Kyiv")
 
 CATEGORIES = ["дорога", "маркет", "їжа", "паби", "аптеки", "інше"]
 CAT_EMOJI = {
@@ -56,6 +58,10 @@ BTN_SETTINGS = "⚙️ Налаштування"
 
 bot = telebot.TeleBot(TOKEN, threaded=False)
 user_states = {}
+
+
+def now_kyiv() -> datetime:
+    return datetime.now(KYIV_TZ).replace(tzinfo=None)
 
 
 def get_conn():
@@ -125,7 +131,7 @@ def ensure_user(user_id: int):
                 """INSERT INTO user_budget
                    (user_id, total_budget, total_spent, cycle_start, cycle_days, bank_balance, piggy_bank, cycle_mode, extra_budget)
                    VALUES (?, 0, 0, ?, 3, 0, 0, 'custom', 0)""",
-                (user_id, datetime.now().isoformat()),
+                (user_id, now_kyiv().isoformat()),
             )
         for cat in CATEGORIES:
             conn.execute(
@@ -245,7 +251,7 @@ def process_monobank_event(payload: dict):
         )
         cur = conn.execute(
             "INSERT INTO transactions (user_id, category, amount, note, created_at) VALUES (?, ?, ?, ?, ?)",
-            (uid, cat, uah, desc, datetime.now().isoformat()),
+            (uid, cat, uah, desc, now_kyiv().isoformat()),
         )
         tx_id = cur.lastrowid
 
@@ -303,26 +309,35 @@ def progress_bar(spent: float, budget: float, width: int = 8) -> str:
     return f"{'█' * filled}{'░' * (width - filled)} {pct}%"
 
 
-def weekend_guidance(total_left: float, road_spent: float) -> list:
+def weekend_guidance(total_budget: float, total_left: float, road_spent: float) -> list:
     tickets_left = max(0.0, WEEKEND_TICKETS_TOTAL - road_spent)
     free_left = max(0.0, total_left - tickets_left)
     sunday_target = WEEKEND_SUNDAY_LIMIT
-    weekday = datetime.now().weekday()
+    fri_sat_start = max(0.0, total_budget - WEEKEND_TICKETS_TOTAL - sunday_target)
+    fri_sat_left = max(0.0, free_left - sunday_target)
+    half = fri_sat_start / 2.0
+    weekday = now_kyiv().weekday()  # 4=Пт, 5=Сб, 6=Нд
 
     if weekday == 4:
-        fri_sat = max(0.0, free_left - sunday_target)
+        spent_fri = max(0.0, fri_sat_start - fri_sat_left)
+        today_left = half - spent_fri
+        today_str = f"{today_left:.0f} грн" if today_left >= 0 else f"0 грн (перевитрата {abs(today_left):.0f} грн)"
         return [
-            f"📆 Сьогодні (Пт): ~{fri_sat / 2:.0f} грн/день (Пт+Сб: {fri_sat:.0f} грн)",
-            f"🌅 На неділю відкладено: {sunday_target:.0f} грн",
+            f"📆 На сьогодні (Пт): {today_str} (з {half:.0f} грн)",
+            f"📅 Залишок на Пт+Сб: {fri_sat_left:.0f} грн | 🌅 Нд: {sunday_target:.0f} грн",
         ]
     elif weekday == 5:
-        sat_left = max(0.0, free_left - sunday_target)
-        return [f"📆 Сьогодні (Сб): {sat_left:.0f} грн (на неділю лишаємо {sunday_target:.0f} грн)"]
+        return [
+            f"📆 На сьогодні (Сб): {fri_sat_left:.0f} грн",
+            f"🌅 На неділю відкладено: {sunday_target:.0f} грн",
+        ]
     elif weekday == 6:
-        return [f"📆 Сьогодні (Нд): {free_left:.0f} грн (ліміт: {sunday_target:.0f} грн)"]
+        return [f"📆 На сьогодні (Нд): {free_left:.0f} грн (ліміт: {sunday_target:.0f} грн)"]
     else:
-        fri_sat = max(0.0, free_left - sunday_target)
-        return [f"📆 План Пт–Сб: ~{fri_sat / 2:.0f} грн/день | Нд: {sunday_target:.0f} грн"]
+        return [
+            f"📆 Старт Пт: {half:.0f} грн | Сб: {half:.0f} грн",
+            f"🌅 На неділю відкладено: {sunday_target:.0f} грн",
+        ]
 
 
 def apply_expense(user_id: int, category: str, amount: float, note: str = ""):
@@ -337,7 +352,7 @@ def apply_expense(user_id: int, category: str, amount: float, note: str = ""):
         )
         conn.execute(
             "INSERT INTO transactions (user_id, category, amount, note, created_at) VALUES (?, ?, ?, ?, ?)",
-            (user_id, category, amount, note, datetime.now().isoformat()),
+            (user_id, category, amount, note, now_kyiv().isoformat()),
         )
         cat_budget, cat_spent = conn.execute(
             "SELECT budget, spent FROM categories WHERE user_id = ? AND name = ?",
@@ -441,26 +456,25 @@ def btn_expenses(message):
     piggy_bank = piggy_bank or 0
     cat_map = {name: (budget, spent) for name, budget, spent in cats}
 
-    end_dt = datetime.fromisoformat(cycle_start) + timedelta(days=cycle_days)
-    rem = end_dt - datetime.now()
+    start_date = datetime.fromisoformat(cycle_start).date()
+    today = now_kyiv().date()
+    end_date = start_date + timedelta(days=cycle_days - 1)
+    days_left = (end_date - today).days + 1
     total_left = total_budget - total_spent
 
     if cycle_mode in ("lviv", "weekend"):
         header_time = "🦁 Режим: Львів (Пт–Нд)"
         road_spent = cat_map.get("дорога", (0, 0))[1]
-        guidance_lines = weekend_guidance(total_left, road_spent)
+        guidance_lines = weekend_guidance(total_budget, total_left, road_spent)
     else:
-        if cycle_mode == "home":
-            header_time = "🏠 Режим: Дім (Пн–Чт)"
-        elif rem.total_seconds() > 0:
-            header_time = f"⏳ До кінця циклу: {rem.days} дн. {rem.seconds // 3600} год. (з {cycle_days} дн.)"
+        if days_left > 0:
+            if cycle_mode == "home":
+                header_time = f"🏠 Режим: Дім (Пн–Чт) — залишилось {days_left} дн."
+            else:
+                header_time = f"⏳ Залишилось днів: {days_left} (з {cycle_days} дн.)"
+            guidance_lines = [f"📆 Орієнтир: ~{max(0.0, total_left) / days_left:.0f} грн/день"]
         else:
             header_time = f"⏳ Період ({cycle_days} дн.) завершився — онови в «{BTN_SETTINGS}»"
-
-        if rem.total_seconds() > 0:
-            days_for_avg = max(1.0, rem.total_seconds() / 86400)
-            guidance_lines = [f"📆 Орієнтир: ~{max(0.0, total_left) / days_for_avg:.0f} грн/день"]
-        else:
             guidance_lines = ["📆 Період завершено"]
 
     lines = [
@@ -475,8 +489,6 @@ def btn_expenses(message):
         b, s = cat_map.get(cat, (0, 0))
         bar = progress_bar(s, b)
         lines.append(f"{CAT_EMOJI[cat]} {cat}: {b - s:.2f} / {b:.2f} грн  [{bar}]")
-
-    lines.append("\nОбери категорію для запису або напиши «сума категорія [нотатка]»:")
 
     ikb = types.InlineKeyboardMarkup(row_width=3)
     ikb.add(
@@ -756,8 +768,8 @@ def handle_callbacks(call):
         user_states.pop(uid, None)
         with get_conn() as conn:
             conn.execute(
-                "UPDATE user_budget SET cycle_days = 3, cycle_mode = 'lviv', extra_budget = 0 WHERE user_id = ?",
-                (uid,),
+                "UPDATE user_budget SET cycle_days = 3, cycle_mode = 'lviv', extra_budget = 0, cycle_start = ? WHERE user_id = ?",
+                (now_kyiv().isoformat(), uid),
             )
             for cat, limit_val in LVIV_TEMPLATE.items():
                 conn.execute(
@@ -784,8 +796,8 @@ def handle_callbacks(call):
         user_states.pop(uid, None)
         with get_conn() as conn:
             conn.execute(
-                "UPDATE user_budget SET cycle_days = 4, cycle_mode = 'home', extra_budget = 0 WHERE user_id = ?",
-                (uid,),
+                "UPDATE user_budget SET cycle_days = 4, cycle_mode = 'home', extra_budget = 0, cycle_start = ? WHERE user_id = ?",
+                (now_kyiv().isoformat(), uid),
             )
             for cat, limit_val in HOME_TEMPLATE.items():
                 conn.execute(
@@ -849,13 +861,13 @@ def handle_callbacks(call):
             if data == "reset:piggy":
                 conn.execute(
                     "UPDATE user_budget SET piggy_bank = piggy_bank + ?, total_spent = 0, extra_budget = 0, cycle_start = ? WHERE user_id = ?",
-                    (left, datetime.now().isoformat(), uid),
+                    (left, now_kyiv().isoformat(), uid),
                 )
                 msg = f"🪙 {left:.2f} грн додано в скарбничку! Новий цикл на {cycle_days or 3} дн. розпочато."
             else:
                 conn.execute(
                     "UPDATE user_budget SET total_spent = 0, extra_budget = 0, cycle_start = ? WHERE user_id = ?",
-                    (datetime.now().isoformat(), uid),
+                    (now_kyiv().isoformat(), uid),
                 )
                 msg = f"🔄 Новий цикл на {cycle_days or 3} дн. розпочато! Усі витрати обнулено."
 
@@ -887,7 +899,7 @@ def handle_callbacks(call):
             writer.writerow([created_at[:16].replace("T", " "), cat, f"{amount:.2f}", note])
 
         bio = io.BytesIO(buf.getvalue().encode("utf-8-sig"))
-        bio.name = f"sknara_{datetime.now().strftime('%Y-%m-%d')}.csv"
+        bio.name = f"sknara_{now_kyiv().strftime('%Y-%m-%d')}.csv"
         bot.send_document(call.message.chat.id, bio, caption="📤 Експорт твоїх витрат")
 
     elif data == "undo:last":
@@ -916,6 +928,52 @@ def handle_callbacks(call):
             call.message.chat.id,
             call.message.message_id,
         )
+
+    elif data == "exp:дорога":
+        user_states[uid] = {"action": "wait_expense_amount", "category": "дорога"}
+        ikb = types.InlineKeyboardMarkup(row_width=2)
+        ikb.add(
+            types.InlineKeyboardButton("🎫 160", callback_data="road:160"),
+            types.InlineKeyboardButton("🎫 115", callback_data="road:115"),
+            types.InlineKeyboardButton("🎫 23", callback_data="road:23_menu"),
+            types.InlineKeyboardButton("🎫 30", callback_data="road:30"),
+        )
+        bot.answer_callback_query(call.id)
+        bot.send_message(
+            call.message.chat.id,
+            "🚗 Дорога — обери квиток або введи суму вручну:",
+            reply_markup=ikb,
+        )
+
+    elif data in ("road:160", "road:115", "road:30"):
+        amount = float(data.split(":", 1)[1])
+        user_states.pop(uid, None)
+        reply = apply_expense(uid, "дорога", amount, f"квиток {int(amount)}")
+        bot.answer_callback_query(call.id, f"Списано {int(amount)} грн")
+        bot.edit_message_text(reply, call.message.chat.id, call.message.message_id)
+
+    elif data == "road:23_menu":
+        ikb = types.InlineKeyboardMarkup(row_width=3)
+        ikb.add(
+            types.InlineKeyboardButton("1 (23 грн)", callback_data="road:23:1"),
+            types.InlineKeyboardButton("2 (46 грн)", callback_data="road:23:2"),
+            types.InlineKeyboardButton("3 (69 грн)", callback_data="road:23:3"),
+        )
+        bot.answer_callback_query(call.id)
+        bot.edit_message_text(
+            "🎫 Квитки по 23 грн — обери кількість:",
+            call.message.chat.id,
+            call.message.message_id,
+            reply_markup=ikb,
+        )
+
+    elif data.startswith("road:23:"):
+        qty = int(data.split(":")[2])
+        amount = 23.0 * qty
+        user_states.pop(uid, None)
+        reply = apply_expense(uid, "дорога", amount, f"{qty} квит. по 23")
+        bot.answer_callback_query(call.id, f"Списано {int(amount)} грн")
+        bot.edit_message_text(reply, call.message.chat.id, call.message.message_id)
 
     elif data.startswith("exp:"):
         cat = data.split(":", 1)[1]
@@ -951,8 +1009,8 @@ def handle_text(message):
             user_states.pop(uid, None)
             with get_conn() as conn:
                 conn.execute(
-                    "UPDATE user_budget SET cycle_days = ?, cycle_mode = 'custom' WHERE user_id = ?",
-                    (days, uid),
+                    "UPDATE user_budget SET cycle_days = ?, cycle_mode = 'custom', cycle_start = ? WHERE user_id = ?",
+                    (days, now_kyiv().isoformat(), uid),
                 )
             bot.reply_to(message, f"📅 Період бюджету оновлено: {days} дн.", reply_markup=main_keyboard())
             return
