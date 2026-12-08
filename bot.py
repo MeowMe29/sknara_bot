@@ -316,7 +316,7 @@ def weekend_guidance(total_budget: float, total_left: float, road_spent: float) 
     fri_sat_start = max(0.0, total_budget - WEEKEND_TICKETS_TOTAL - sunday_target)
     fri_sat_left = max(0.0, free_left - sunday_target)
     half = fri_sat_start / 2.0
-    weekday = now_kyiv().weekday()  # 4=Пт, 5=Сб, 6=Нд
+    weekday = now_kyiv().weekday()
 
     if weekday == 4:
         spent_fri = max(0.0, fri_sat_start - fri_sat_left)
@@ -472,7 +472,13 @@ def btn_expenses(message):
                 header_time = f"🏠 Режим: Дім (Пн–Чт) — залишилось {days_left} дн."
             else:
                 header_time = f"⏳ Залишилось днів: {days_left} (з {cycle_days} дн.)"
-            guidance_lines = [f"📆 Орієнтир: ~{max(0.0, total_left) / days_left:.0f} грн/день"]
+            days_elapsed_incl = max(1, min(cycle_days, (today - start_date).days + 1))
+            daily_base = total_budget / cycle_days
+            today_allowance = (daily_base * days_elapsed_incl) - total_spent
+            if today_allowance >= 0:
+                guidance_lines = [f"📆 На сьогодні: {today_allowance:.0f} грн (база: {daily_base:.0f} грн/день)"]
+            else:
+                guidance_lines = [f"📆 На сьогодні: 0 грн (перевитрата {abs(today_allowance):.0f} грн; база: {daily_base:.0f} грн/день)"]
         else:
             header_time = f"⏳ Період ({cycle_days} дн.) завершився — онови в «{BTN_SETTINGS}»"
             guidance_lines = ["📆 Період завершено"]
