@@ -41,7 +41,7 @@ HOME_TEMPLATE = {
     "інше": 0.0,
     "аптеки": 0.0,
 }
-WEEKEND_SUNDAY_LIMIT = 100.0
+WEEKEND_SUNDAY_LIMIT = 260.0
 
 MCC_MAP = {
     "дорога": {4111, 4112, 4121, 4131, 4784, 5541, 5542, 7523},
@@ -565,7 +565,7 @@ def apply_cycle_start(user_id: int, action_type: str, mode: str, days: int) -> s
             "• 🍔 їжа: 300 грн\n"
             "• 🍺 паби: 330 грн\n"
             "• 📦 інше: 100 грн\n"
-            "• 🌅 на неділю відкладено 100 грн"
+            "• 🌅 на неділю відкладено 260 грн (100 + квиток 160)"
         )
     if mode == "home":
         return (
