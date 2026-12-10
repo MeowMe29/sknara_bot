@@ -41,6 +41,7 @@ HOME_TEMPLATE = {
     "інше": 0.0,
     "аптеки": 0.0,
 }
+WEEKEND_FRI_TICKET = 160.0
 WEEKEND_SUNDAY_LIMIT = 260.0
 
 MCC_MAP = {
@@ -310,17 +311,19 @@ def progress_bar(spent: float, budget: float, width: int = 8) -> str:
 
 def weekend_guidance(total_budget: float, total_left: float) -> list:
     sunday_target = WEEKEND_SUNDAY_LIMIT
-    fri_sat_start = max(0.0, total_budget - sunday_target)
+    fri_ticket = WEEKEND_FRI_TICKET
     fri_sat_left = max(0.0, total_left - sunday_target)
-    half = fri_sat_start / 2.0
+    free_pool = max(0.0, total_budget - sunday_target - fri_ticket)
+    sat_start = free_pool / 2.0
+    fri_start = sat_start + fri_ticket
     weekday = now_kyiv().weekday()
 
     if weekday == 4:
-        spent_fri = max(0.0, fri_sat_start - fri_sat_left)
-        today_left = half - spent_fri
+        spent_fri = max(0.0, total_budget - total_left)
+        today_left = fri_start - spent_fri
         today_str = f"{today_left:.0f} грн" if today_left >= 0 else f"0 грн (перевитрата {abs(today_left):.0f} грн)"
         return [
-            f"📆 На сьогодні (Пт): {today_str} (з {half:.0f} грн)",
+            f"📆 На сьогодні (Пт): {today_str} (з {fri_start:.0f} грн, вкл. квиток {fri_ticket:.0f})",
             f"📅 Залишок на Пт+Сб: {fri_sat_left:.0f} грн | 🌅 Нд: {sunday_target:.0f} грн",
         ]
     elif weekday == 5:
@@ -332,7 +335,7 @@ def weekend_guidance(total_budget: float, total_left: float) -> list:
         return [f"📆 На сьогодні (Нд): {total_left:.0f} грн (ліміт: {sunday_target:.0f} грн)"]
     else:
         return [
-            f"📆 Старт Пт: {half:.0f} грн | Сб: {half:.0f} грн",
+            f"📆 Старт Пт: {fri_start:.0f} грн (вкл. квиток {fri_ticket:.0f}) | Сб: {sat_start:.0f} грн",
             f"🌅 На неділю відкладено: {sunday_target:.0f} грн",
         ]
 
