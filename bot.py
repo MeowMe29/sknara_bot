@@ -417,6 +417,168 @@ def apply_transfer(user_id: int, from_cat: str, to_cat: str, amount: float) -> s
     )
 
 
+def apply_piggy_withdraw(user_id: int, amount: float) -> str:
+    with get_conn() as conn:
+        piggy = conn.execute(
+            "SELECT COALESCE(piggy_bank, 0) FROM user_budget WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()[0]
+        if piggy < amount:
+            return f"⚠️ У скарбничці лише {piggy:.2f} грн — не вистачає для зняття {amount:.2f} грн."
+
+        conn.execute(
+            "UPDATE user_budget SET piggy_bank = piggy_bank - ?, extra_budget = COALESCE(extra_budget, 0) + ? WHERE user_id = ?",
+            (amount, amount, user_id),
+        )
+        total_budget = sync_total_budget(conn, user_id)
+        total_spent, new_piggy = conn.execute(
+            "SELECT total_spent, piggy_bank FROM user_budget WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+
+    total_left = total_budget - total_spent
+    return (
+        f"🪙 Знято {amount:.2f} грн зі скарбнички → додано в активний бюджет\n"
+        f"💰 Активний бюджет: {total_left:.2f} / {total_budget:.2f} грн\n"
+        f"🪙 Скарбничка: {new_piggy:.2f} грн"
+    )
+
+
+def apply_piggy_deposit(user_id: int, amount: float) -> str:
+    with get_conn() as conn:
+        total_budget, total_spent = conn.execute(
+            "SELECT total_budget, total_spent FROM user_budget WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+        total_left = total_budget - total_spent
+        if total_left < amount:
+            return f"⚠️ У поточному бюджеті залишилось лише {total_left:.2f} грн — не вистачає, щоб відкласти {amount:.2f} грн."
+
+        conn.execute(
+            "UPDATE user_budget SET piggy_bank = COALESCE(piggy_bank, 0) + ?, extra_budget = COALESCE(extra_budget, 0) - ? WHERE user_id = ?",
+            (amount, amount, user_id),
+        )
+        new_total = sync_total_budget(conn, user_id)
+        new_piggy = conn.execute(
+            "SELECT piggy_bank FROM user_budget WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()[0]
+
+    new_left = new_total - total_spent
+    return (
+        f"🪙 Відкладено +{amount:.2f} грн з бюджету у скарбничку\n"
+        f"💰 Активний бюджет: {new_left:.2f} / {new_total:.2f} грн\n"
+        f"🪙 Скарбничка: {new_piggy:.2f} грн"
+    )
+
+
+def build_cycle_confirm_markup(mode: str, days: int, left: float):
+    ikb = types.InlineKeyboardMarkup(row_width=1)
+    if left > 0:
+        ikb.add(
+            types.InlineKeyboardButton(
+                f"🪙 Відкласти {left:.2f} грн у скарбничку і почати",
+                callback_data=f"cstart:piggy:{mode}:{days}",
+            ),
+            types.InlineKeyboardButton(
+                "🔄 Обнулити витрати і почати",
+                callback_data=f"cstart:zero:{mode}:{days}",
+            ),
+            types.InlineKeyboardButton(
+                "➡️ Залишити поточні витрати як є",
+                callback_data=f"cstart:keep:{mode}:{days}",
+            ),
+        )
+    else:
+        ikb.add(
+            types.InlineKeyboardButton(
+                "🔄 Обнулити витрати і почати",
+                callback_data=f"cstart:zero:{mode}:{days}",
+            ),
+            types.InlineKeyboardButton(
+                "➡️ Залишити поточні витрати як є",
+                callback_data=f"cstart:keep:{mode}:{days}",
+            ),
+        )
+    return ikb
+
+
+def apply_cycle_start(user_id: int, action_type: str, mode: str, days: int) -> str:
+    with get_conn() as conn:
+        total_budget, total_spent = conn.execute(
+            "SELECT total_budget, total_spent FROM user_budget WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+        left = max(0.0, total_budget - total_spent)
+
+        if mode == "lviv":
+            conn.execute(
+                "UPDATE user_budget SET cycle_days = 3, cycle_mode = 'lviv', cycle_start = ? WHERE user_id = ?",
+                (now_kyiv().isoformat(), user_id),
+            )
+            for cat, limit_val in LVIV_TEMPLATE.items():
+                conn.execute(
+                    "UPDATE categories SET budget = ? WHERE user_id = ? AND name = ?",
+                    (limit_val, user_id, cat),
+                )
+        elif mode == "home":
+            conn.execute(
+                "UPDATE user_budget SET cycle_days = 4, cycle_mode = 'home', cycle_start = ? WHERE user_id = ?",
+                (now_kyiv().isoformat(), user_id),
+            )
+            for cat, limit_val in HOME_TEMPLATE.items():
+                conn.execute(
+                    "UPDATE categories SET budget = ? WHERE user_id = ? AND name = ?",
+                    (limit_val, user_id, cat),
+                )
+        else:
+            conn.execute(
+                "UPDATE user_budget SET cycle_days = ?, cycle_mode = 'custom', cycle_start = ? WHERE user_id = ?",
+                (days, now_kyiv().isoformat(), user_id),
+            )
+
+        piggy_msg = ""
+        if action_type == "piggy":
+            conn.execute(
+                "UPDATE user_budget SET piggy_bank = COALESCE(piggy_bank, 0) + ?, total_spent = 0, extra_budget = 0 WHERE user_id = ?",
+                (left, user_id),
+            )
+            conn.execute("UPDATE categories SET spent = 0 WHERE user_id = ?", (user_id,))
+            piggy_msg = f"🪙 {left:.2f} грн відкладено у скарбничку!\n"
+        elif action_type == "zero":
+            conn.execute(
+                "UPDATE user_budget SET total_spent = 0, extra_budget = 0 WHERE user_id = ?",
+                (user_id,),
+            )
+            conn.execute("UPDATE categories SET spent = 0 WHERE user_id = ?", (user_id,))
+            piggy_msg = "🔄 Витрати обнулено.\n"
+        else:
+            if mode in ("lviv", "home"):
+                conn.execute("UPDATE user_budget SET extra_budget = 0 WHERE user_id = ?", (user_id,))
+
+        total = sync_total_budget(conn, user_id)
+
+    if mode == "lviv":
+        return (
+            f"{piggy_msg}"
+            f"🦁 Режим «Львів (Пт–Нд)» увімкнено!\n"
+            f"💰 Бюджет за шаблоном: {total:.0f} грн\n"
+            "• 🚗 дорога: 370 грн\n"
+            "• 🛒 маркет: 500 грн\n"
+            "• 🍔 їжа: 300 грн\n"
+            "• 🍺 паби: 330 грн\n"
+            "• 📦 інше: 100 грн\n"
+            "• 🌅 на неділю відкладено 100 грн"
+        )
+    if mode == "home":
+        return (
+            f"{piggy_msg}"
+            f"🏠 Режим «Дім (Пн–Чт)» увімкнено (4 дні)!\n"
+            f"💰 Активний бюджет: {total:.0f} грн (🛒 маркет: 400 грн)."
+        )
+    return f"{piggy_msg}📅 Період бюджету оновлено: {days} дн."
+
+
 @bot.message_handler(commands=["start", "help"])
 def cmd_start(message):
     ensure_user(message.from_user.id)
@@ -427,6 +589,7 @@ def cmd_start(message):
         "Швидкі команди текстом:\n"
         "• `180 їжа шаурма` — витрата\n"
         "• `+200 їжа` або `+5000 банк` — надходження\n"
+        "• `100 скарбничка` / `+100 скарбничка` — зняти або покласти у скарбничку\n"
         "• `100 маркет-паби` — переказ між категоріями",
         parse_mode="Markdown",
         reply_markup=main_keyboard(),
@@ -770,55 +933,32 @@ def handle_callbacks(call):
             reply_markup=ikb,
         )
 
-    elif data == "days:lviv":
+    elif data in ("days:lviv", "days:home"):
         user_states.pop(uid, None)
+        mode = "lviv" if data == "days:lviv" else "home"
+        days = 3 if mode == "lviv" else 4
         with get_conn() as conn:
-            conn.execute(
-                "UPDATE user_budget SET cycle_days = 3, cycle_mode = 'lviv', extra_budget = 0, cycle_start = ? WHERE user_id = ?",
-                (now_kyiv().isoformat(), uid),
-            )
-            for cat, limit_val in LVIV_TEMPLATE.items():
-                conn.execute(
-                    "UPDATE categories SET budget = ? WHERE user_id = ? AND name = ?",
-                    (limit_val, uid, cat),
-                )
-            total = sync_total_budget(conn, uid)
-        bot.answer_callback_query(call.id, "Режим «Львів» увімкнено!")
+            total_budget, total_spent = conn.execute(
+                "SELECT total_budget, total_spent FROM user_budget WHERE user_id = ?",
+                (uid,),
+            ).fetchone()
+        left = total_budget - total_spent
+        title = "🦁 Львів (Пт–Нд)" if mode == "lviv" else "🏠 Дім (Пн–Чт)"
+        bot.answer_callback_query(call.id)
         bot.edit_message_text(
-            f"🦁 Режим «Львів (Пт–Нд)» увімкнено!\n"
-            f"💰 Бюджет за шаблоном: {total:.0f} грн\n"
-            "• 🚗 дорога: 370 грн\n"
-            "• 🛒 маркет: 500 грн\n"
-            "• 🍔 їжа: 300 грн\n"
-            "• 🍺 паби: 330 грн\n"
-            "• 📦 інше: 100 грн\n"
-            "• 🌅 на неділю відкладено 100 грн\n\n"
-            "Якщо починаєш вихідні з чистого аркуша — натисни «🔄 Перезапустити бюджет».",
+            f"📅 Запуск циклу «{title}»\n"
+            f"Залишок попереднього бюджету: {left:.2f} грн\n\n"
+            "Що зробити із залишком та витратами?",
             call.message.chat.id,
             call.message.message_id,
+            reply_markup=build_cycle_confirm_markup(mode, days, left),
         )
 
-    elif data == "days:home":
-        user_states.pop(uid, None)
-        with get_conn() as conn:
-            conn.execute(
-                "UPDATE user_budget SET cycle_days = 4, cycle_mode = 'home', extra_budget = 0, cycle_start = ? WHERE user_id = ?",
-                (now_kyiv().isoformat(), uid),
-            )
-            for cat, limit_val in HOME_TEMPLATE.items():
-                conn.execute(
-                    "UPDATE categories SET budget = ? WHERE user_id = ? AND name = ?",
-                    (limit_val, uid, cat),
-                )
-            total = sync_total_budget(conn, uid)
-        bot.answer_callback_query(call.id, "Режим «Дім» увімкнено!")
-        bot.edit_message_text(
-            f"🏠 Режим «Дім (Пн–Чт)» увімкнено (4 дні)!\n"
-            f"💰 Активний бюджет: {total:.0f} грн (🛒 маркет: 400 грн).\n\n"
-            "Якщо починаєш новий цикл з чистого аркуша — натисни «🔄 Перезапустити бюджет».",
-            call.message.chat.id,
-            call.message.message_id,
-        )
+    elif data.startswith("cstart:"):
+        _, action_type, mode, days_s = data.split(":", 3)
+        msg = apply_cycle_start(uid, action_type, mode, int(days_s))
+        bot.answer_callback_query(call.id, "Готово!")
+        bot.edit_message_text(msg, call.message.chat.id, call.message.message_id)
 
     elif data == "menu:reset":
         with get_conn() as conn:
@@ -1014,11 +1154,18 @@ def handle_text(message):
                 return
             user_states.pop(uid, None)
             with get_conn() as conn:
-                conn.execute(
-                    "UPDATE user_budget SET cycle_days = ?, cycle_mode = 'custom', cycle_start = ? WHERE user_id = ?",
-                    (days, now_kyiv().isoformat(), uid),
-                )
-            bot.reply_to(message, f"📅 Період бюджету оновлено: {days} дн.", reply_markup=main_keyboard())
+                total_budget, total_spent = conn.execute(
+                    "SELECT total_budget, total_spent FROM user_budget WHERE user_id = ?",
+                    (uid,),
+                ).fetchone()
+            left = total_budget - total_spent
+            bot.send_message(
+                message.chat.id,
+                f"📅 Запуск циклу на {days} дн.\n"
+                f"Залишок попереднього бюджету: {left:.2f} грн\n\n"
+                "Що зробити із залишком та витратами?",
+                reply_markup=build_cycle_confirm_markup("custom", days, left),
+            )
             return
 
         if action == "wait_expense_amount":
@@ -1130,11 +1277,14 @@ def handle_text(message):
                 reply_markup=main_keyboard(),
             )
             return
+        if target == "скарбничка":
+            bot.reply_to(message, apply_piggy_deposit(uid, amount), reply_markup=main_keyboard())
+            return
         target = CAT_ALIASES.get(target, target)
         if target not in CATEGORIES:
             bot.reply_to(
                 message,
-                f"Невідома категорія «{target}».\nДоступні: {', '.join(CATEGORIES)}, банк",
+                f"Невідома категорія «{target}».\nДоступні: {', '.join(CATEGORIES)}, банк, скарбничка",
             )
             return
         with get_conn() as conn:
@@ -1182,7 +1332,7 @@ def handle_text(message):
     else:
         bot.reply_to(
             message,
-            "Обери дію на панелі або напиши:\n• 150 їжа шаурма\n• +200 їжа / +5000 банк\n• 100 маркет-паби",
+            "Обери дію на панелі або напиши:\n• 150 їжа шаурма\n• +200 їжа / +5000 банк\n• 100 скарбничка / +100 скарбничка\n• 100 маркет-паби",
             reply_markup=main_keyboard(),
         )
         return
@@ -1191,12 +1341,16 @@ def handle_text(message):
         bot.reply_to(message, "Сума має бути більшою за 0.")
         return
 
+    if cat_input == "скарбничка":
+        bot.reply_to(message, apply_piggy_withdraw(uid, amount), reply_markup=main_keyboard())
+        return
+
     cat_input = CAT_ALIASES.get(cat_input, cat_input)
 
     if cat_input not in CATEGORIES:
         bot.reply_to(
             message,
-            f"Невідома категорія «{cat_input}».\nДоступні: {', '.join(CATEGORIES)}",
+            f"Невідома категорія «{cat_input}».\nДоступні: {', '.join(CATEGORIES)}, скарбничка",
         )
         return
 
