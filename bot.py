@@ -41,7 +41,6 @@ HOME_TEMPLATE = {
     "інше": 0.0,
     "аптеки": 0.0,
 }
-WEEKEND_TICKETS_TOTAL = 320.0
 WEEKEND_SUNDAY_LIMIT = 100.0
 
 MCC_MAP = {
@@ -309,12 +308,10 @@ def progress_bar(spent: float, budget: float, width: int = 8) -> str:
     return f"{'█' * filled}{'░' * (width - filled)} {pct}%"
 
 
-def weekend_guidance(total_budget: float, total_left: float, road_spent: float) -> list:
-    tickets_left = max(0.0, WEEKEND_TICKETS_TOTAL - road_spent)
-    free_left = max(0.0, total_left - tickets_left)
+def weekend_guidance(total_budget: float, total_left: float) -> list:
     sunday_target = WEEKEND_SUNDAY_LIMIT
-    fri_sat_start = max(0.0, total_budget - WEEKEND_TICKETS_TOTAL - sunday_target)
-    fri_sat_left = max(0.0, free_left - sunday_target)
+    fri_sat_start = max(0.0, total_budget - sunday_target)
+    fri_sat_left = max(0.0, total_left - sunday_target)
     half = fri_sat_start / 2.0
     weekday = now_kyiv().weekday()
 
@@ -332,7 +329,7 @@ def weekend_guidance(total_budget: float, total_left: float, road_spent: float) 
             f"🌅 На неділю відкладено: {sunday_target:.0f} грн",
         ]
     elif weekday == 6:
-        return [f"📆 На сьогодні (Нд): {free_left:.0f} грн (ліміт: {sunday_target:.0f} грн)"]
+        return [f"📆 На сьогодні (Нд): {total_left:.0f} грн (ліміт: {sunday_target:.0f} грн)"]
     else:
         return [
             f"📆 Старт Пт: {half:.0f} грн | Сб: {half:.0f} грн",
@@ -627,8 +624,7 @@ def btn_expenses(message):
 
     if cycle_mode in ("lviv", "weekend"):
         header_time = "🦁 Режим: Львів (Пт–Нд)"
-        road_spent = cat_map.get("дорога", (0, 0))[1]
-        guidance_lines = weekend_guidance(total_budget, total_left, road_spent)
+        guidance_lines = weekend_guidance(total_budget, total_left)
     else:
         if days_left > 0:
             if cycle_mode == "home":
