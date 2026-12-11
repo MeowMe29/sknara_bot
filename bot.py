@@ -319,30 +319,31 @@ def progress_bar(spent: float, budget: float, width: int = 8) -> str:
 def weekend_guidance(total_budget: float, total_left: float) -> list:
     sunday_target = WEEKEND_SUNDAY_LIMIT
     fri_ticket = WEEKEND_FRI_TICKET
-    fri_sat_left = max(0.0, total_left - sunday_target)
-    free_pool = max(0.0, total_budget - sunday_target - fri_ticket)
-    sat_start = free_pool / 2.0
-    fri_start = sat_start + fri_ticket
+    fri_sat_start = max(0.0, total_budget - sunday_target)
+    fri_sat_diff = total_left - sunday_target
+    fri_sat_left = max(0.0, fri_sat_diff)
     weekday = now_kyiv().weekday()
 
+    if fri_sat_diff >= 0:
+        fri_sat_str = f"{fri_sat_left:.0f} / {fri_sat_start:.0f} грн"
+    else:
+        fri_sat_str = f"0 / {fri_sat_start:.0f} грн (залізли в Нд на {abs(fri_sat_diff):.0f} грн)"
+
     if weekday == 4:
-        spent_fri = max(0.0, total_budget - total_left)
-        today_left = fri_start - spent_fri
-        today_str = f"{today_left:.0f} грн" if today_left >= 0 else f"0 грн (перевитрата {abs(today_left):.0f} грн)"
         return [
-            f"📆 На сьогодні (Пт): {today_str} (з {fri_start:.0f} грн, вкл. квиток {fri_ticket:.0f})",
-            f"📅 Залишок на Пт+Сб: {fri_sat_left:.0f} грн | 🌅 Нд: {sunday_target:.0f} грн",
+            f"📆 На Пт–Сб: {fri_sat_str} (вкл. квиток {fri_ticket:.0f})",
+            f"🌅 На неділю відкладено: {sunday_target:.0f} грн",
         ]
     elif weekday == 5:
         return [
-            f"📆 На сьогодні (Сб): {fri_sat_left:.0f} грн",
+            f"📆 На Пт–Сб: {fri_sat_str}",
             f"🌅 На неділю відкладено: {sunday_target:.0f} грн",
         ]
     elif weekday == 6:
         return [f"📆 На сьогодні (Нд): {total_left:.0f} грн (ліміт: {sunday_target:.0f} грн)"]
     else:
         return [
-            f"📆 Старт Пт: {fri_start:.0f} грн (вкл. квиток {fri_ticket:.0f}) | Сб: {sat_start:.0f} грн",
+            f"📆 На Пт–Сб: {fri_sat_start:.0f} грн (вкл. квиток {fri_ticket:.0f})",
             f"🌅 На неділю відкладено: {sunday_target:.0f} грн",
         ]
 
@@ -566,6 +567,7 @@ def apply_cycle_start(user_id: int, action_type: str, mode: str, days: int) -> s
         total = sync_total_budget(conn, user_id)
 
     if mode == "lviv":
+        fri_sat_start = max(0.0, total - WEEKEND_SUNDAY_LIMIT)
         return (
             f"{piggy_msg}"
             f"🦁 Режим «Львів (Пт–Нд)» увімкнено!\n"
@@ -575,6 +577,7 @@ def apply_cycle_start(user_id: int, action_type: str, mode: str, days: int) -> s
             "• 🍔 їжа: 300 грн\n"
             "• 🍺 паби: 330 грн\n"
             "• 📦 інше: 100 грн\n"
+            f"• 📆 на Пт–Сб: {fri_sat_start:.0f} грн (вкл. квиток {WEEKEND_FRI_TICKET:.0f})\n"
             "• 🌅 на неділю відкладено 260 грн (100 + квиток 160)"
         )
     if mode == "home":
