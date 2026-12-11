@@ -163,7 +163,7 @@ def detect_category_by_mcc(mcc: int, desc: str) -> str:
         return "аптеки"
     if any(w in d for w in ("glovo", "bolt food", "mc donald", "kfc", "пузата")):
         return "їжа"
-    if any(w in d for w in ("uklon", "bolt", "uber", "укрзалізниця", "uz.gov")):
+    if any(w in d for w in ("uklon", "bolt", "uber", "укрзалізниця", "uz.gov", "leocard", "леокарт", "львівавтодор")):
         return "дорога"
     for cat, codes in MCC_MAP.items():
         if mcc in codes:
@@ -171,18 +171,24 @@ def detect_category_by_mcc(mcc: int, desc: str) -> str:
     return "інше"
 
 
-def is_internal_mono_op(desc: str) -> bool:
+def is_internal_mono_op(desc: str, amount_kop: int = 0) -> bool:
     d = desc.lower()
-    keywords = (
+    always_ignore = (
         "банку", "банки", "банці", "банкою",
         "округлен", "свою картку", "власну картку",
         "чорну картку", "чорної картки", "білу картку", "білої картки",
         "на картку", "з картки", "між своїми",
         "єпідтрим", "валютну картку", "валютної картки",
-        "термінал", "поповнення картки", "поповнення готівкою",
-        "ibox", "easypay", "city24", "cash-in", "банкомат",
+        "поповнення картки", "поповнення готівкою",
+        "cash-in", "банкомат",
     )
-    return any(k in d for k in keywords)
+    if any(k in d for k in always_ignore):
+        return True
+    if amount_kop > 0:
+        topup_terminals = ("термінал", "ibox", "easypay", "city24")
+        if any(k in d for k in topup_terminals):
+            return True
+    return False
 
 
 def mono_fix_keyboard(tx_id: int, current_cat: str):
@@ -216,7 +222,8 @@ def process_monobank_event(payload: dict):
         conn.execute("INSERT INTO mono_seen (mono_id) VALUES (?)", (mono_id,))
 
         desc = (item.get("description") or "Monobank").strip()
-        if is_internal_mono_op(desc):
+        if is_internal_mono_op(desc, amount_kop):
+            print(f"[MONO] ignored internal: {amount_kop} {desc}", flush=True)
             return
 
         uah = round(abs(amount_kop) / 100.0, 2)
