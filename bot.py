@@ -172,10 +172,10 @@ def detect_category_by_mcc(mcc: int, desc: str) -> str:
 
 
 def is_internal_mono_op(desc: str, amount_kop: int = 0) -> bool:
-    d = desc.lower()
+    d = desc.lower().strip()
     always_ignore = (
         "банку", "банки", "банці", "банкою",
-        "округлен", "свою картку", "власну картку",
+        "дірява кишеня", "округлен", "свою картку", "власну картку",
         "чорну картку", "чорної картки", "білу картку", "білої картки",
         "на картку", "з картки", "між своїми",
         "єпідтрим", "валютну картку", "валютної картки",
@@ -187,6 +187,8 @@ def is_internal_mono_op(desc: str, amount_kop: int = 0) -> bool:
     if amount_kop > 0:
         topup_terminals = ("термінал", "ibox", "easypay", "city24")
         if any(k in d for k in topup_terminals):
+            return True
+        if re.fullmatch(r"\d+(?:[.,]\d+)?%", d) or re.fullmatch(r"до\s+\d+\s*[₴]?", d):
             return True
     return False
 
@@ -425,6 +427,43 @@ def apply_transfer(user_id: int, from_cat: str, to_cat: str, amount: float) -> s
     )
 
 
+def apply_spent_transfer(user_id: int, from_cat: str, to_cat: str, amount: float) -> str:
+    if from_cat == to_cat:
+        return "⚠️ Не можна перенести витрату в ту саму категорію."
+
+    with get_conn() as conn:
+        from_spent = conn.execute(
+            "SELECT spent FROM categories WHERE user_id = ? AND name = ?",
+            (user_id, from_cat),
+        ).fetchone()[0]
+        if from_spent < amount:
+            return f"⚠️ У «{CAT_EMOJI.get(from_cat, '')} {from_cat}» витрачено лише {from_spent:.2f} грн — не можна перенести {amount:.2f} грн."
+
+        conn.execute(
+            "UPDATE categories SET spent = spent - ? WHERE user_id = ? AND name = ?",
+            (amount, user_id, from_cat),
+        )
+        conn.execute(
+            "UPDATE categories SET spent = spent + ? WHERE user_id = ? AND name = ?",
+            (amount, user_id, to_cat),
+        )
+
+        new_from_b, new_from_s = conn.execute(
+            "SELECT budget, spent FROM categories WHERE user_id = ? AND name = ?",
+            (user_id, from_cat),
+        ).fetchone()
+        new_to_b, new_to_s = conn.execute(
+            "SELECT budget, spent FROM categories WHERE user_id = ? AND name = ?",
+            (user_id, to_cat),
+        ).fetchone()
+
+    return (
+        f"🔄 Перенесено витрату {amount:.2f} грн: {CAT_EMOJI[from_cat]} {from_cat} → {CAT_EMOJI[to_cat]} {to_cat}\n"
+        f"{CAT_EMOJI[from_cat]} {from_cat}: витрачено {new_from_s:.2f}, залишок {new_from_b - new_from_s:.2f} / {new_from_b:.2f} грн\n"
+        f"{CAT_EMOJI[to_cat]} {to_cat}: витрачено {new_to_s:.2f}, залишок {new_to_b - new_to_s:.2f} / {new_to_b:.2f} грн"
+    )
+
+
 def apply_piggy_withdraw(user_id: int, amount: float) -> str:
     with get_conn() as conn:
         piggy = conn.execute(
@@ -600,7 +639,8 @@ def cmd_start(message):
         "• `180 їжа шаурма` — витрата\n"
         "• `+200 їжа` або `+5000 банк` — надходження\n"
         "• `100 скарбничка` / `+100 скарбничка` — зняти або покласти у скарбничку\n"
-        "• `100 маркет-паби` — переказ між категоріями",
+        "• `100 маркет-паби` — переказ ліміту між категоріями\n"
+        "• `10 маркет+їжа` — перенести витрачену суму між категоріями",
         parse_mode="Markdown",
         reply_markup=main_keyboard(),
     )
@@ -1310,6 +1350,23 @@ def handle_text(message):
         )
         return
 
+    m_spent_tr = re.match(r"^(\d+(?:[.,]\d+)?)\s+(\S+?)\s*\+\s*(\S+)$", text)
+    if m_spent_tr:
+        amount = parse_amount(m_spent_tr.group(1))
+        from_cat = CAT_ALIASES.get(m_spent_tr.group(2).strip().lower(), m_spent_tr.group(2).strip().lower())
+        to_cat = CAT_ALIASES.get(m_spent_tr.group(3).strip().lower(), m_spent_tr.group(3).strip().lower())
+        if amount is None:
+            bot.reply_to(message, "Сума має бути більшою за 0.")
+            return
+        if from_cat not in CATEGORIES or to_cat not in CATEGORIES:
+            bot.reply_to(
+                message,
+                f"Перевір назви категорій.\nДоступні: {', '.join(CATEGORIES)}",
+            )
+            return
+        bot.reply_to(message, apply_spent_transfer(uid, from_cat, to_cat, amount), reply_markup=main_keyboard())
+        return
+
     m_tr = re.match(r"^(\d+(?:[.,]\d+)?)\s+(\S+?)\s*-\s*(\S+)$", text)
     if m_tr:
         amount = parse_amount(m_tr.group(1))
@@ -1369,3 +1426,4 @@ def handle_text(message):
 if __name__ == "__main__":
     init_db()
     bot.infinity_polling()
+
