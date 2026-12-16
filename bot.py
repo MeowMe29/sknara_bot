@@ -1,3 +1,4 @@
+```python
 import csv
 import io
 import os
@@ -10,6 +11,7 @@ from telebot import types
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TOKEN = os.environ.get("BOT_TOKEN", "")
+MONO_USER_ID = int(os.environ.get("MONO_USER_ID", "0") or 0)
 DB_PATH = os.path.join(BASE_DIR, "expenses.db")
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
 
@@ -229,13 +231,19 @@ def process_monobank_event(payload: dict):
     if not mono_id or amount_kop == 0:
         return
 
+    if MONO_USER_ID:
+        ensure_user(MONO_USER_ID)
+
     with get_conn() as conn:
         if conn.execute("SELECT 1 FROM mono_seen WHERE mono_id = ?", (mono_id,)).fetchone():
             return
-        row = conn.execute("SELECT user_id FROM user_budget LIMIT 1").fetchone()
-        if not row:
-            return
-        uid = row[0]
+        if MONO_USER_ID:
+            uid = MONO_USER_ID
+        else:
+            row = conn.execute("SELECT user_id FROM user_budget ORDER BY rowid ASC LIMIT 1").fetchone()
+            if not row:
+                return
+            uid = row[0]
         conn.execute("INSERT INTO mono_seen (mono_id) VALUES (?)", (mono_id,))
 
         desc = (item.get("description") or "Monobank").strip()
@@ -755,6 +763,11 @@ def apply_cycle_start(user_id: int, action_type: str, mode: str, days: int) -> s
             f"💰 Активний бюджет: {total:.0f} грн (🛒 маркет: 400 грн)."
         )
     return f"{piggy_msg}📅 Період бюджету оновлено: {days} дн."
+
+
+@bot.message_handler(commands=["id"])
+def cmd_id(message):
+    bot.reply_to(message, f"Твій Telegram ID: `{message.from_user.id}`", parse_mode="Markdown")
 
 
 @bot.message_handler(commands=["faq"])
@@ -1600,3 +1613,4 @@ def handle_text(message):
 if __name__ == "__main__":
     init_db()
     bot.infinity_polling()
+```
